@@ -40,6 +40,9 @@ Run these read-only checks in order when auditing supply-chain exposure for up t
 
 ## Tool Sequence
 
+- **Single-package fast path**: Read \`npm://package/{name}/security\` (or \`npm://package/{name}%40{version}/security\`) first to get \`npmVulnerabilities\`, \`npmDeprecated\`, and \`npmRepoStats\` in one snapshot, then inspect \`npmDeps\`, \`npmChangelogAnalysis\`, and \`npmMaintainers\`.
+- **Batch mode (2-25 packages)**: Run steps 1 to 5 across the batch.
+
 1. **\`npmVulnerabilities\`**: Query OSV.dev across the package, its transitive tree from \`deps.dev\`, and ecosystem siblings (such as \`react-dom\` when auditing \`react\`).
 2. **\`npmDeps\`** with \`includeFullContent: false\`: Inspect direct, dev, and peer dependency counts without saturating context. Read \`npm://package/{name}/deps\` on demand to trace transitive chains.
 3. **\`npmDeprecated\`**: Detect deprecated root packages and deprecated direct, dev, or peer dependencies.
@@ -49,7 +52,7 @@ Run these read-only checks in order when auditing supply-chain exposure for up t
 ## On-Demand Resources & Deep Reference
 
 - Read \`npm://package/{name}/security\` (or \`npm://package/{name}%40{version}/security\`) for a consolidated JSON security snapshot.
-- Read \`references/security-signals.md\` in this skill directory for severity thresholds, OpenSSF Scorecard \`-1\` handling, and \`no_repo_found\` / \`not_github_repo\` states.
+- Read \`skill://npm-security-audit/references/security-signals.md\` (or \`references/security-signals.md\` via \`SkillsClient\`) for severity thresholds, OpenSSF Scorecard \`-1\` handling, and \`no_repo_found\` / \`not_github_repo\` states.
 - Read \`doc://server/methodology\` for exact OSV filtering and OWASP LLM01 rules.
 
 ## Security Constraint (OWASP LLM01)
@@ -82,7 +85,7 @@ name: npm-migration-evaluation
 description: "Compare npm replacement candidates using bundle size, adoption trends, TypeScript support, and license checks."
 license: MIT
 compatibility: "Requires npm-sentinel-mcp tools via MCP (STDIO or Streamable HTTP)"
-allowed-tools: "npmAlternatives npmSearch npmCompare npmTrends npmSize npmTypes npmLicenseCompatibility"
+allowed-tools: "npmAlternatives npmSearch npmCompare npmTrends npmSize npmTypes npmLicenseCompatibility npmPackageReadme"
 metadata:
   domain: migration
   version: "2.0.0"
@@ -104,7 +107,7 @@ Use this workflow when replacing an existing dependency or benchmarking candidat
 
 - Read \`npm://package/{name}/manifest\` for consolidated metadata, \`dist\`, and TypeScript resolution per package.
 - Read \`npm://package/{name}/readme\` (after checking \`npmPackageReadme\` with \`includeFullContent: false\`) to verify API ergonomics.
-- Read \`references/migration-matrix.md\` for decision weighting criteria and \`sizeSource: "npm-registry-fallback"\` interpretation.
+- Read \`skill://npm-migration-evaluation/references/migration-matrix.md\` (or \`references/migration-matrix.md\` via \`SkillsClient\`) for decision weighting criteria and \`sizeSource: "npm-registry-fallback"\` interpretation.
 `,
 	'npm-migration-evaluation/references/migration-matrix.md': `# Migration Decision Matrix & Fallback Reference
 
@@ -149,11 +152,12 @@ Assess long-term sustainability and maintenance health of existing project depen
 3. **\`npmMaintainers\`**: Verify maintainer count and ownership continuity.
 4. **\`npmLicenseCompatibility\`**: Confirm SPDX license compliance across the dependency set.
 5. **\`npmDeps\`** and **\`npmPackageReadme\`** with \`includeFullContent: false\`: Keep payloads compact; follow \`resource_link\` URIs (\`npm://package/{name}/deps\`, \`npm://package/{name}/readme\`) only when deep inspection is needed.
+   - **Important when \`githubStats\` is \`null\`**: Packages in passive/legacy maintenance mode (such as \`moment\`) can still score \`>= 0.70\` if they had a minor patch without \`deps.dev\` GitHub issue signals. Always inspect \`npmPackageReadme\` (\`npm://package/{name}/readme\`) and \`npmVersions\` for maintenance-mode notices before marking a mature dependency \`Healthy\`.
 
 ## On-Demand Resources & Deep Reference
 
 - Read \`npm://package/{name}/manifest\` for quick metadata, dependency counts, and TypeScript coverage.
-- Read \`references/scoring-and-licenses.md\` for exact \`getLocalPackageMetrics\` weights and health thresholds.
+- Read \`skill://npm-dependency-health/references/scoring-and-licenses.md\` (or \`references/scoring-and-licenses.md\` via \`SkillsClient\`) for exact \`getLocalPackageMetrics\` weights and health thresholds.
 - Read \`doc://server/methodology\` for server-wide formula definitions.
 `,
 	'npm-dependency-health/references/scoring-and-licenses.md': `# Health Scoring Weights & License Reference
@@ -182,13 +186,15 @@ Assess long-term sustainability and maintenance health of existing project depen
 | \`maintenanceScore\` | \`>= 0.70\` | \`0.40 - 0.69\` | \`< 0.40\` |
 | \`qualityScore\` | \`>= 0.75\` | \`0.50 - 0.74\` | \`< 0.50\` |
 | \`maintainersCount\` | \`>= 2\` | \`1\` (established org) | \`0\` or sudden unknown transfer |
+
+- **Passive / Legacy Maintenance Caveat (\`githubStats: null\`)**: When \`deps.dev\` lacks GitHub repository data (\`githubStats\` is \`null\`), \`maintenanceScore\` reflects \`maintenancePublish\` alone without the \`* 0.7 + issuesScore\` adjustment. Mature packages in passive or legacy maintenance mode (such as \`moment\`) can therefore exceed \`0.70\` for both \`npmScore\` and \`maintenanceScore\` after minor patches. Always inspect \`npmPackageReadme\` (\`includeFullContent: false\`, followed by \`npm://package/{name}/readme\`) and \`npmVersions\` for maintenance-mode notices before marking a mature package \`Healthy\`.
 `,
 	'npm-package-triage/SKILL.md': `---
 name: npm-package-triage
 description: "Run a fast pre-install triage gate (GO, CAUTION, REJECT) before adding npm packages to a project."
 license: MIT
 compatibility: "Requires npm-sentinel-mcp tools via MCP (STDIO or Streamable HTTP)"
-allowed-tools: "npmSearch npmLatest npmVulnerabilities npmDeprecated npmTypes npmSize npmLicenseCompatibility npmScore"
+allowed-tools: "npmSearch npmLatest npmVulnerabilities npmDeprecated npmTypes npmSize npmLicenseCompatibility npmScore npmAlternatives"
 metadata:
   domain: triage
   version: "2.0.0"
@@ -203,18 +209,19 @@ Execute this fast vetting gate before approving \`npm install\`, \`pnpm add\`, o
 2. **\`npmLatest\`**, **\`npmTypes\`**, and **\`npmSize\`**: Confirm latest version, license, TypeScript support, and bundle/unpacked footprint.
 3. **\`npmVulnerabilities\`** and **\`npmDeprecated\`**: Screen for known OSV advisories and deprecated packages or dependencies.
 4. **\`npmLicenseCompatibility\`** and **\`npmScore\`**: Validate license compatibility with the host project and confirm baseline maintenance/quality scores.
+5. **\`npmAlternatives\`** (when a candidate triggers **REJECT**): Identify vetted replacement candidates before reporting the block.
 
 ## On-Demand Resources & Deep Reference
 
 - Follow returned \`resource_link\` URIs (\`npm://package/{name}/manifest\`, \`npm://package/{name}/security\`) to inspect flagged packages without re-running tools.
-- Read \`references/triage-checklist.md\` for exact **GO**, **CAUTION**, and **REJECT** gate criteria.
+- Read \`skill://npm-package-triage/references/triage-checklist.md\` (or \`references/triage-checklist.md\` via \`SkillsClient\`) for exact **GO**, **CAUTION**, and **REJECT** gate criteria (including Tier-1 single-maintainer calibration).
 `,
 	'npm-package-triage/references/triage-checklist.md': `# Pre-Install Triage Gate Criteria
 
 ## Verdict Definitions
 
-- **GO**: Safe for immediate adoption. Zero known \`HIGH\`/\`CRITICAL\` CVEs, not deprecated, compatible SPDX license, active maintenance (\`maintenanceScore >= 0.50\`), and acceptable footprint.
-- **CAUTION**: Adopt only with documented mitigation or pinning. Triggers include \`MODERATE\`/\`LOW\` transitive advisories, \`@types/*\` fallback instead of built-in types, \`npmSize\` returning \`npm-registry-fallback\` (requiring manual bundle verification), single maintainer, or \`UNKNOWN\` license pending repo verification.
+- **GO**: Safe for immediate adoption. Zero known \`HIGH\`/\`CRITICAL\` CVEs, not deprecated, compatible SPDX license, active maintenance (\`maintenanceScore >= 0.50\`), and acceptable footprint. Established Tier-1 libraries with high sustained adoption, no suspicious recent ownership transfers, and \`maintenanceScore >= 0.50\` remain **GO** even with a single active maintainer (note the bus factor as an observation).
+- **CAUTION**: Adopt only with documented mitigation or pinning. Triggers include \`MODERATE\`/\`LOW\` transitive advisories, \`@types/*\` fallback instead of built-in types, \`npmSize\` returning \`npm-registry-fallback\` (requiring manual bundle verification), single maintainer on newer, low-adoption, or unbacked critical packages (for established Tier-1 libraries with high sustained adoption, no suspicious transfers, and \`maintenanceScore >= 0.50\`, keep **GO** and note bus factor), or \`UNKNOWN\` license pending repo verification.
 - **REJECT**: Block installation and pick an alternative via \`npmAlternatives\`. Triggers include \`isPackageDeprecated: true\`, unpatched \`CRITICAL\`/\`HIGH\` vulnerabilities in the latest release, incompatible copyleft license (\`GPL*\` in proprietary/permissive project), or severe abandonment (\`maintenanceScore < 0.30\` with stalled releases).
 
 ## Batch & Edge-Case Rules
