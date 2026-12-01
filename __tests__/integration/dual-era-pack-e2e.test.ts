@@ -1,6 +1,7 @@
 import * as child_process from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -453,7 +454,7 @@ describe.sequential('Dual-Era MCP Protocol & Packaged Consumer E2E', () => {
 				'http.js',
 			);
 
-			const imported = await import(`file://${httpModulePath.replace(/\\/g, '/')}`);
+			const imported = await import(/* @vite-ignore */ pathToFileURL(httpModulePath).href);
 			createMcpHttpHandler = imported.createMcpHttpHandler;
 			expect(typeof createMcpHttpHandler).toBe('function');
 		});

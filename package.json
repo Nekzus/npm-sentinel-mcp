@@ -31,7 +31,7 @@
   ],
   "scripts": {
     "build": "pnpm run build:stdio",
-    "sync:version": "node -e \"const fs=require('node:fs');const v=JSON.parse(fs.readFileSync('package.json','utf8')).version;const next=`export const SERVER_VERSION = '${v}';\\n`;if(fs.readFileSync('src/core/version.ts','utf8')!==next)fs.writeFileSync('src/core/version.ts',next)\"",
+    "sync:version": "node -e \"const fs=require('node:fs'),q=String.fromCharCode(39);const v=JSON.parse(fs.readFileSync('package.json','utf8')).version;const next='export const SERVER_VERSION = '+q+v+q+';\\n';if(fs.readFileSync('src/core/version.ts','utf8')!==next)fs.writeFileSync('src/core/version.ts',next)\"",
     "build:stdio": "pnpm run sync:version && tsc && shx chmod +x dist/*.js",
     "prepare": "husky",
     "dev": "tsx watch index.ts",
