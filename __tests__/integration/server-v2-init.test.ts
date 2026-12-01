@@ -1285,6 +1285,80 @@ describe('SDK v2.4.0 Primitives (Signal, Progress, ResourceLink, Templates, Comp
 		await pagedClient.close();
 	});
 
+	test('should maintain allowed-tools parity and dual reference URIs across all embedded skills', async () => {
+		const skillsClient = new SkillsClient(client);
+		const [{ tools }, listResult] = await Promise.all([client.listTools(), skillsClient.list()]);
+		const registeredToolNames = new Set(tools.map((t) => t.name));
+
+		expect(listResult.skills.length).toBe(4);
+
+		for (const skill of listResult.skills) {
+			const skillName = skill.frontmatter.name;
+			const rawAllowedTools = skill.frontmatter['allowed-tools'];
+			const allowedTools =
+				typeof rawAllowedTools === 'string'
+					? rawAllowedTools.trim().split(/\s+/).filter(Boolean)
+					: Array.isArray(rawAllowedTools)
+						? rawAllowedTools.filter((item): item is string => typeof item === 'string')
+						: [];
+
+			expect(allowedTools.length).toBeGreaterThan(0);
+
+			// 1. Cada identificador en allowed-tools debe existir en tools/list
+			for (const toolName of allowedTools) {
+				expect(
+					registeredToolNames.has(toolName),
+					`Skill ${skillName} declares unknown tool "${toolName}" in allowed-tools`,
+				).toBe(true);
+			}
+
+			const allowedToolSet = new Set(allowedTools);
+			const mainSkillFile = await skillsClient.read(skill);
+			expect(mainSkillFile.verified).toBe(true);
+
+			const skillBody = mainSkillFile.body ?? mainSkillFile.text ?? '';
+			expect(skillBody.length).toBeGreaterThan(0);
+
+			const referenceResources = (skill.resources ?? []).filter((res) => res.uri !== skill.uri);
+			expect(referenceResources.length).toBeGreaterThan(0);
+
+			const documentsToInspect: Array<{ label: string; text: string }> = [
+				{ label: `${skillName}/SKILL.md`, text: skillBody },
+			];
+
+			for (const refResource of referenceResources) {
+				const relPath = refResource.uri.replace(`skill://${skillName}/`, '');
+				expect(relPath.startsWith('references/')).toBe(true);
+
+				// 3. Exigir URI skill:// completa y ruta relativa independiente para soportar ambos modos de lectura
+				expect(skillBody).toContain(refResource.uri);
+				expect(skillBody.replaceAll(refResource.uri, '')).toContain(relPath);
+
+				const refFile = await skillsClient.read(skill, relPath);
+				expect(refFile.verified).toBe(true);
+				expect(refFile.text).toBeDefined();
+				documentsToInspect.push({
+					label: `${skillName}/${relPath}`,
+					text: refFile.text ?? '',
+				});
+			}
+
+			// 2. Toda herramienta del servidor citada en SKILL.md o references/*.md debe estar autorizada en allowed-tools
+			for (const doc of documentsToInspect) {
+				for (const toolName of registeredToolNames) {
+					const escapedTool = toolName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+					const toolPattern = new RegExp(`(?<![A-Za-z0-9_-])${escapedTool}(?![A-Za-z0-9_-])`);
+					if (toolPattern.test(doc.text)) {
+						expect(
+							allowedToolSet.has(toolName),
+							`${doc.label} cites "${toolName}" which is missing from ${skillName} allowed-tools`,
+						).toBe(true);
+					}
+				}
+			}
+		}
+	});
+
 	test('packageSecurity should expose OSV errors, preserve non-GitHub repositoryUrl, and degrade on transient deprecation errors', async () => {
 		vi.stubGlobal(
 			'fetch',
