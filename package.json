@@ -1,6 +1,6 @@
 {
   "name": "@nekzus/mcp-server",
-  "version": "1.27.0-alpha.1",
+  "version": "1.27.0-alpha.2",
   "mcpName": "io.github.Nekzus/npm-sentinel-mcp",
   "description": "Model Context Protocol (MCP v2 & v1) server for npm package intelligence: OSV.dev vulnerability scanning, OpenSSF Scorecard metrics, dependency graphs, TypeScript checks, bundle sizes, and MCP Skills across STDIO and Streamable HTTP.",
   "packageManager": "pnpm@11.23.0",
