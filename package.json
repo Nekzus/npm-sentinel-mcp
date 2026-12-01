@@ -2,7 +2,7 @@
   "name": "@nekzus/mcp-server",
   "version": "1.26.2",
   "mcpName": "io.github.Nekzus/npm-sentinel-mcp",
-  "description": "NPM Sentinel MCP - A powerful Model Context Protocol (MCP) server that revolutionizes NPM package analysis through AI. Built to integrate with Claude and Anthropic AI, it provides real-time intelligence on package security, dependencies, and performance.",
+  "description": "Model Context Protocol (MCP v2 & v1) server for npm package intelligence: OSV.dev vulnerability scanning, OpenSSF Scorecard metrics, dependency graphs, TypeScript checks, bundle sizes, and MCP Skills across STDIO and Streamable HTTP.",
   "packageManager": "pnpm@11.23.0",
   "type": "module",
   "module": "./dist/index.js",
@@ -31,7 +31,8 @@
   ],
   "scripts": {
     "build": "pnpm run build:stdio",
-    "build:stdio": "tsc && shx chmod +x dist/*.js",
+    "sync:version": "node -e \"const fs=require('node:fs');const v=JSON.parse(fs.readFileSync('package.json','utf8')).version;const next=`export const SERVER_VERSION = '${v}';\\n`;if(fs.readFileSync('src/core/version.ts','utf8')!==next)fs.writeFileSync('src/core/version.ts',next)\"",
+    "build:stdio": "pnpm run sync:version && tsc && shx chmod +x dist/*.js",
     "prepare": "husky",
     "dev": "tsx watch index.ts",
     "start": "node dist/index.js",
@@ -75,7 +76,14 @@
     "api",
     "json-rpc",
     "esm",
-    "typescript-types"
+    "typescript-types",
+    "mcp-v2",
+    "mcp-skills",
+    "resource-templates",
+    "cloudflare-workers",
+    "streamable-http",
+    "supply-chain-security",
+    "openssf-scorecard"
   ],
   "author": {
     "name": "nekzus",
@@ -94,7 +102,6 @@
   "dependencies": {
     "@modelcontextprotocol/core": "^2.4.0",
     "@modelcontextprotocol/server": "^2.4.0",
-    "node-fetch": "3.3.2",
     "zod": "^4.6.7"
   },
   "devDependencies": {

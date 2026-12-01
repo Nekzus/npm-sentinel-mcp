@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import { beforeEach, describe, expect, test, vi } from 'vitest';
 import { cacheGet, cacheSet, checkCacheInvalidation } from '../../src/cache';
+import { installDefaultNodeLockfileInvalidator } from '../../src/core/node-lockfile-cache';
 
 vi.mock('node:fs');
 
@@ -20,6 +21,7 @@ describe('Cache mtimeMs + size fast-path', () => {
 			() => ({ mtimeMs: mockMtimeMs, size: mockSize }) as fs.Stats,
 		);
 		vi.mocked(fs.readFileSync).mockImplementation(() => Buffer.from(mockContent));
+		installDefaultNodeLockfileInvalidator({ eagerInit: false });
 	});
 
 	test('should avoid re-reading lockfile when mtimeMs and size are unchanged, and invalidate when they change', () => {

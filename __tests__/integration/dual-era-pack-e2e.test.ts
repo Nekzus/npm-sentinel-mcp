@@ -2,6 +2,7 @@ import * as child_process from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
+import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 
@@ -129,22 +130,46 @@ describe.sequential('Dual-Era MCP Protocol & Packaged Consumer E2E', () => {
 			}
 		});
 
-		test('server lists resources and allows reading readme resource', async () => {
+		test('server lists resources, templates, and allows reading readme and methodology resources', async () => {
 			const { resources } = await client.listResources();
-			expect(resources.length).toBe(2);
+			expect(resources).toHaveLength(3);
 
 			const readmeResource = resources.find((r) => r.name === 'serverReadme');
 			expect(readmeResource).toBeDefined();
+			const methodologyResource = resources.find((r) => r.name === 'serverMethodology');
+			expect(methodologyResource).toBeDefined();
 
 			const readResult = await client.readResource({ uri: 'doc://server/readme' });
 			expect(readResult.contents).toHaveLength(1);
 			expect(readResult.contents[0].mimeType).toBe('text/markdown');
+
+			const methodologyResult = await client.readResource({ uri: 'doc://server/methodology' });
+			expect(methodologyResult.contents).toHaveLength(1);
+			expect(methodologyResult.contents[0].mimeType).toBe('text/markdown');
+
+			const { resourceTemplates } = await client.listResourceTemplates();
+			const templateUris = resourceTemplates.map((t) => t.uriTemplate);
+			expect(templateUris).toEqual(
+				expect.arrayContaining([
+					'npm://package/{name}/manifest',
+					'npm://package/{name}/security',
+					'npm://package/{name}/readme',
+					'npm://package/{name}/deps',
+				]),
+			);
 		});
 
-		test('server lists prompts and allows retrieving analyze-package prompt', async () => {
+		test('server lists 4 prompts and allows retrieving analyze-package prompt', async () => {
 			const { prompts } = await client.listPrompts();
-			expect(prompts.length).toBe(1);
-			expect(prompts[0].name).toBe('analyze-package');
+			expect(prompts).toHaveLength(4);
+			expect(prompts.map((p) => p.name)).toEqual(
+				expect.arrayContaining([
+					'analyze-package',
+					'audit-supply-chain',
+					'evaluate-migration',
+					'triage-new-dependency',
+				]),
+			);
 
 			const promptResult = await client.getPrompt({
 				name: 'analyze-package',
@@ -152,6 +177,38 @@ describe.sequential('Dual-Era MCP Protocol & Packaged Consumer E2E', () => {
 			});
 			expect(promptResult.messages).toHaveLength(1);
 			expect(promptResult.messages[0].role).toBe('user');
+		});
+
+		test('server exposes 4 skills with references/*.md, SHA-256 digests, and resources/directory/read', async () => {
+			const skillsClient = new SkillsClient(client);
+			expect(skillsClient.supported).toBe(true);
+			expect(skillsClient.directoryRead).toBe(true);
+
+			const skillsList = await skillsClient.list();
+			expect(skillsList.skills.map((s) => s.frontmatter.name)).toEqual([
+				'npm-dependency-health',
+				'npm-migration-evaluation',
+				'npm-package-triage',
+				'npm-security-audit',
+			]);
+			for (const skill of skillsList.skills) {
+				const resources = Array.isArray(skill.resources) ? skill.resources : [];
+				expect(resources.length).toBeGreaterThanOrEqual(2);
+				for (const res of resources) {
+					expect(res.digest).toMatch(/^sha256:/);
+				}
+			}
+
+			const secSkill = skillsList.skills.find((s) => s.frontmatter.name === 'npm-security-audit');
+			expect(secSkill).toBeDefined();
+			const verifiedRef = await skillsClient.read(secSkill!, 'references/security-signals.md');
+			expect(verifiedRef.verified).toBe(true);
+			expect(verifiedRef.text).toContain('Security Signal Interpretation Reference');
+
+			const dirRead = await skillsClient.readDirectory('skill://npm-security-audit/references');
+			expect(dirRead.resources.map((r) => r.uri)).toEqual([
+				'skill://npm-security-audit/references/security-signals.md',
+			]);
 		});
 
 		test('Forense 1: npmLatest con el stack original (tailwindcss, @tailwindcss/postcss, lucide-react, drizzle-orm, vitest, next)', async () => {
@@ -442,7 +499,7 @@ describe.sequential('Dual-Era MCP Protocol & Packaged Consumer E2E', () => {
 			const resResponse = await handleRequest(resRequest);
 			expect(resResponse.status).toBe(200);
 			const resData = await parseMcpResponse(resResponse);
-			expect(resData.result?.resources).toHaveLength(2);
+			expect(resData.result?.resources).toHaveLength(3);
 
 			// Prompts
 			const promptRequest = new Request('http://localhost/mcp', {
@@ -458,7 +515,76 @@ describe.sequential('Dual-Era MCP Protocol & Packaged Consumer E2E', () => {
 			const promptResponse = await handleRequest(promptRequest);
 			expect(promptResponse.status).toBe(200);
 			const promptData = await parseMcpResponse(promptResponse);
-			expect(promptData.result?.prompts).toHaveLength(1);
+			expect(promptData.result?.prompts).toHaveLength(4);
+		});
+
+		test('HTTP Modern (v2 2026-07-28) exposes 4 skills, directory/read, and doc://server/methodology without disk access', async () => {
+			const handleRequest = createMcpHttpHandler();
+			const modernHeaders = {
+				...mcpHeaders,
+				'Mcp-Protocol-Version': '2026-07-28',
+			};
+			const baseMeta = {
+				'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+				'io.modelcontextprotocol/clientInfo': { name: 'e2e-modern', version: '2.0.0' },
+				'io.modelcontextprotocol/clientCapabilities': {},
+			};
+
+			const skillsRes = await handleRequest(
+				new Request('http://localhost/mcp', {
+					method: 'POST',
+					headers: { ...modernHeaders, 'Mcp-Method': 'skills/list' },
+					body: JSON.stringify({
+						jsonrpc: '2.0',
+						id: 'modern-skills-1',
+						method: 'skills/list',
+						params: { _meta: baseMeta },
+					}),
+				}),
+			);
+			expect(skillsRes.status).toBe(200);
+			const skillsJson = await parseMcpResponse(skillsRes);
+			expect(skillsJson.result?.skills).toHaveLength(4);
+
+			const dirRes = await handleRequest(
+				new Request('http://localhost/mcp', {
+					method: 'POST',
+					headers: {
+						...modernHeaders,
+						'Mcp-Method': 'resources/directory/read',
+						'Mcp-Name': 'skill://npm-package-triage',
+					},
+					body: JSON.stringify({
+						jsonrpc: '2.0',
+						id: 'modern-dir-1',
+						method: 'resources/directory/read',
+						params: { uri: 'skill://npm-package-triage', _meta: baseMeta },
+					}),
+				}),
+			);
+			expect(dirRes.status).toBe(200);
+			const dirJson = await parseMcpResponse(dirRes);
+			expect(dirJson.result?.resources).toHaveLength(2);
+
+			const methRes = await handleRequest(
+				new Request('http://localhost/mcp', {
+					method: 'POST',
+					headers: {
+						...modernHeaders,
+						'Mcp-Method': 'resources/read',
+						'Mcp-Name': 'doc://server/methodology',
+					},
+					body: JSON.stringify({
+						jsonrpc: '2.0',
+						id: 'modern-meth-1',
+						method: 'resources/read',
+						params: { uri: 'doc://server/methodology', _meta: baseMeta },
+					}),
+				}),
+			);
+			expect(methRes.status).toBe(200);
+			const methJson = await parseMcpResponse(methRes);
+			expect(methJson.result?.contents?.[0]?.text).toContain('getLocalPackageMetrics');
 		});
 
 		test('HTTP Modern (v2) handles tools/call with structuredContent output', async () => {

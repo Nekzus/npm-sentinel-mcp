@@ -1,21 +1,38 @@
 export {
-	handleNpmAlternatives,
-	handleNpmChangelogAnalysis,
-	handleNpmCompare,
-	handleNpmDeprecated,
+	createEmptyArrayErrorResponse,
+	type HandlerExecutionOptions,
+	wrapUntrustedContent,
+} from './common.js';
+export {
+	fetchTransitiveDependenciesFromDepsDev,
 	handleNpmDeps,
-	handleNpmLatest,
-	handleNpmLicenseCompatibility,
+	handleNpmTypes,
+} from './dependencies.js';
+export {
+	type DepsDevProjectData,
+	fetchRepoStatsFromDepsDev,
+	getLocalPackageMetrics,
+	handleNpmCompare,
 	handleNpmMaintainers,
 	handleNpmMaintenance,
-	handleNpmPackageReadme,
 	handleNpmQuality,
 	handleNpmRepoStats,
 	handleNpmScore,
-	handleNpmSearch,
 	handleNpmSize,
 	handleNpmTrends,
-	handleNpmTypes,
+	type LocalScoreResult,
+} from './metrics.js';
+export {
+	fetchReadmeFromCDN,
+	handleNpmLatest,
+	handleNpmPackageReadme,
+	handleNpmSearch,
 	handleNpmVersions,
+} from './registry.js';
+export {
+	handleNpmAlternatives,
+	handleNpmChangelogAnalysis,
+	handleNpmDeprecated,
+	handleNpmLicenseCompatibility,
 	handleNpmVulnerabilities,
-} from '../../index.js';
+} from './security.js';
