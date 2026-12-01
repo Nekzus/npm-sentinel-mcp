@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import {
 	handleNpmAlternatives,
 	handleNpmChangelogAnalysis,
@@ -42,88 +42,91 @@ const createMockErrorResponse = (
 	});
 };
 
-vi.mock('node-fetch', () => {
-	return {
-		default: vi.fn().mockImplementation((url: string) => {
-			if (url.includes('registry.npmjs.org/-/v1/search')) {
-				const queryMatch = url.match(/text=([^&]+)/);
-				const query = queryMatch ? decodeURIComponent(queryMatch[1]) : '';
-				if (mockResponses.has(`search:${query}`)) {
-					return mockResponses.get(`search:${query}`)!();
-				}
-				return createMockResponse({
-					total: 1,
-					objects: [
-						{
-							package: {
-								name: 'express',
-								version: '4.18.2',
-								description: 'Default mock search result',
-							},
-							score: { final: 0.9, detail: { quality: 0.9, popularity: 0.9, maintenance: 0.9 } },
-							searchScore: 10000,
+function createGlobalFetchMock() {
+	return vi.fn().mockImplementation((url: string) => {
+		if (url.includes('registry.npmjs.org/-/v1/search')) {
+			const queryMatch = url.match(/text=([^&]+)/);
+			const query = queryMatch ? decodeURIComponent(queryMatch[1]) : '';
+			if (mockResponses.has(`search:${query}`)) {
+				return mockResponses.get(`search:${query}`)!();
+			}
+			return createMockResponse({
+				total: 1,
+				objects: [
+					{
+						package: {
+							name: 'express',
+							version: '4.18.2',
+							description: 'Default mock search result',
 						},
-					],
+						score: { final: 0.9, detail: { quality: 0.9, popularity: 0.9, maintenance: 0.9 } },
+						searchScore: 10000,
+					},
+				],
+			});
+		}
+
+		const packageNameMatch = url.match(
+			/registry\.npmjs\.org\/((?:@[\w.-]+\/)?[\w.-]+)(?:\/([\w.-]+))?$/,
+		);
+		let lookupKey = '';
+
+		if (packageNameMatch) {
+			const [, name, version] = packageNameMatch;
+			lookupKey = version ? `${name}@${version}` : name;
+			if (mockResponses.has(lookupKey)) {
+				return mockResponses.get(lookupKey)!();
+			}
+			if (mockResponses.has(name)) {
+				return mockResponses.get(name)!();
+			}
+		} else {
+			if (mockResponses.has(url)) {
+				return mockResponses.get(url)!();
+			}
+		}
+
+		if (lookupKey.startsWith('express') || url.includes('express')) {
+			// If checking for latest version specifically, return the version object
+			if (url.endsWith('/latest') || lookupKey.endsWith('@latest')) {
+				return createMockResponse({
+					name: 'express',
+					version: '4.18.2',
+					description: 'Fast, unopinionated, minimalist web framework',
+					dependencies: { 'body-parser': '1.20.1' },
+					readme: 'Default Express Readme',
+					maintainers: [{ name: 'dougwilson', email: 'doug@somethingdoug.com' }],
+					dist: { shasum: '...', tarball: '...' },
 				});
 			}
-
-			const packageNameMatch = url.match(
-				/registry\.npmjs\.org\/((?:@[\w.-]+\/)?[\w.-]+)(?:\/([\w.-]+))?$/,
-			);
-			let lookupKey = '';
-
-			if (packageNameMatch) {
-				const [, name, version] = packageNameMatch;
-				lookupKey = version ? `${name}@${version}` : name;
-				if (mockResponses.has(lookupKey)) {
-					return mockResponses.get(lookupKey)!();
-				}
-				if (mockResponses.has(name)) {
-					return mockResponses.get(name)!();
-				}
-			} else {
-				if (mockResponses.has(url)) {
-					return mockResponses.get(url)!();
-				}
-			}
-
-			if (lookupKey.startsWith('express') || url.includes('express')) {
-				// If checking for latest version specifically, return the version object
-				if (url.endsWith('/latest') || lookupKey.endsWith('@latest')) {
-					return createMockResponse({
+			// Otherwise return full package info
+			return createMockResponse({
+				name: 'express',
+				'dist-tags': { latest: '4.18.2' },
+				versions: {
+					'4.18.2': {
 						name: 'express',
 						version: '4.18.2',
-						description: 'Fast, unopinionated, minimalist web framework',
 						dependencies: { 'body-parser': '1.20.1' },
 						readme: 'Default Express Readme',
 						maintainers: [{ name: 'dougwilson', email: 'doug@somethingdoug.com' }],
-						dist: { shasum: '...', tarball: '...' },
-					});
-				}
-				// Otherwise return full package info
-				return createMockResponse({
-					name: 'express',
-					'dist-tags': { latest: '4.18.2' },
-					versions: {
-						'4.18.2': {
-							name: 'express',
-							version: '4.18.2',
-							dependencies: { 'body-parser': '1.20.1' },
-							readme: 'Default Express Readme',
-							maintainers: [{ name: 'dougwilson', email: 'doug@somethingdoug.com' }],
-						},
 					},
-				});
-			}
-			return createMockErrorResponse(404, 'Not Found - Mock Default');
-		}),
-	};
-});
+				},
+			});
+		}
+		return createMockErrorResponse(404, 'Not Found - Mock Default');
+	});
+}
 
 describe('npm registry handlers', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockResponses.clear();
+		vi.stubGlobal('fetch', createGlobalFetchMock());
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
 	});
 
 	describe('handleNpmLatest', () => {

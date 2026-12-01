@@ -1,20 +1,18 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
-
-// Realizar el mock de node-fetch antes de importar index.ts
-vi.mock('node-fetch', () => {
-	return {
-		default: vi.fn(),
-	};
-});
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 
 describe('fetchWithRetry', () => {
-	let fetchMock: any;
+	let fetchMock: ReturnType<typeof vi.fn>;
 
-	beforeEach(async () => {
+	beforeEach(() => {
 		vi.clearAllMocks();
 		vi.useRealTimers();
-		const { default: fetch } = await import('node-fetch');
-		fetchMock = fetch;
+		fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
 	});
 
 	test('should successfully make a request on first try', async () => {
@@ -39,7 +37,6 @@ describe('fetchWithRetry', () => {
 		vi.useFakeTimers();
 		const { fetchWithRetry } = await import('../../index');
 
-		// 1st attempt: 429, 2nd attempt: 200
 		fetchMock
 			.mockImplementationOnce(() =>
 				Promise.resolve({
@@ -61,7 +58,6 @@ describe('fetchWithRetry', () => {
 			{ maxRetries: 1, skipThrottle: true },
 		);
 
-		// Avanzar timers para que el reintento ocurra al instante
 		await vi.runAllTimersAsync();
 
 		const response = await fetchPromise;
@@ -162,7 +158,81 @@ describe('fetchWithRetry', () => {
 				{},
 				{ maxRetries: 0, skipThrottle: true, timeoutMs: 30 },
 			),
-		).rejects.toThrow(/aborted/i);
+		).rejects.toThrow(/aborted|timed out/i);
 		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	test('should abort immediately during retry backoff when options.signal aborts', async () => {
+		vi.useFakeTimers();
+		const { fetchWithRetry } = await import('../../index');
+		const controller = new AbortController();
+
+		fetchMock.mockImplementation(() =>
+			Promise.resolve({
+				status: 503,
+				headers: new Headers(),
+			}),
+		);
+
+		const fetchPromise = fetchWithRetry(
+			'https://example.com/backoff-abort',
+			{ signal: controller.signal },
+			{ maxRetries: 3, skipThrottle: true },
+		);
+
+		// Permitir que se ejecute el primer intento y entre en el backoff de 1000ms
+		await vi.advanceTimersByTimeAsync(50);
+		controller.abort();
+
+		await expect(fetchPromise).rejects.toThrow(/aborted/i);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+	});
+
+	test('should cap Retry-After delay to 30_000 ms', async () => {
+		vi.useFakeTimers();
+		const { fetchWithRetry } = await import('../../index');
+
+		fetchMock
+			.mockImplementationOnce(() =>
+				Promise.resolve({
+					status: 429,
+					headers: new Headers({ 'Retry-After': '3600' }),
+				}),
+			)
+			.mockImplementationOnce(() =>
+				Promise.resolve({
+					status: 200,
+					ok: true,
+					json: () => Promise.resolve({ ok: true }),
+					headers: new Headers(),
+				}),
+			);
+
+		const fetchPromise = fetchWithRetry(
+			'https://example.com/rate-limited',
+			{},
+			{ maxRetries: 1, skipThrottle: true },
+		);
+
+		// A los 29_999 ms aún no debe haber reintentado
+		await vi.advanceTimersByTimeAsync(29_999);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+
+		// Al cruzar los 30_000 ms se dispara el reintento (sin esperar 3600s)
+		await vi.advanceTimersByTimeAsync(2);
+		const res = await fetchPromise;
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(res.status).toBe(200);
+	});
+
+	test('should reject immediately if options.signal is already aborted', async () => {
+		const { fetchWithRetry } = await import('../../index');
+		const controller = new AbortController();
+		controller.abort();
+
+		await expect(
+			fetchWithRetry('https://example.com/aborted', { signal: controller.signal }),
+		).rejects.toThrow(/aborted/i);
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 });

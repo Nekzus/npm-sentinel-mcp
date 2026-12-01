@@ -1,134 +1,329 @@
 # NPM Sentinel MCP Server - Full Protocol & Technical Documentation
 
 ## Protocol Specification
-Version: MCP Dual-Era (2025-11-25 & 2026-07-28 Specs via @modelcontextprotocol/server & @modelcontextprotocol/core)
-Transport: Dual-Era stdio (serveStdio) / Streamable HTTP (createMcpHandler)
-Capabilities: resources, prompts, tools, logging, structuredOutput
+- **Protocol Versions**: MCP Dual-Era (`2025-11-25` & `2026-07-28`) via `@modelcontextprotocol/server@2.4.0` and `@modelcontextprotocol/core@2.4.0`
+- **Transports**:
+  - Dual-Era STDIO: `serveStdio` (`index.ts`, `legacy: "serve"`)
+  - Web Standard Streamable HTTP: `createMcpHttpHandler` (`src/http.ts`, `@nekzus/mcp-server/http`, `legacy: "stateless"`)
+- **Declared Server Capabilities**: `resources`, `prompts`, `tools`, `completions`, `structuredOutput`, `extensions` (`io.modelcontextprotocol/skills` with `directoryRead: true`)
+- **Discovery CacheHints**: `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`, and `server/discover` emit `{ ttlMs: 3_600_000, cacheScope: "public" }`
 
 ### Indirect Prompt Injection Safeguards (OWASP LLM01)
-All tools returning raw 3rd-party Markdown/text (`npmPackageReadme`, `npmChangelogAnalysis`) implement Defense-in-Depth safeguards:
-- **XML Demarcation**: Wraps raw external text inside `<untrusted_external_content source="..." package="..." type="...">` tags.
-- **Metadata Flags (`_meta`)**: Attaches `_meta.untrustedExternalContent = true` and `_meta.sources` arrays to response content.
-- **Tool & Prompt Directives**: Tool schemas and prompts explicitly instruct consuming models to process content strictly as passive data.
+Tools returning third-party Markdown or release text (`npmPackageReadme`, `npmChangelogAnalysis`) implement defense-in-depth controls:
+- **XML Data Demarcation**: Wraps external text inside `<untrusted_external_content source="..." package="..." type="...">` tags and escapes closing `</untrusted_external_content` tags case-insensitively (`&lt;/untrusted_external_content`).
+- **Metadata Flags (`_meta`)**: Attaches `_meta.untrustedExternalContent = true` and `_meta.sources` arrays on text content items.
+- **Protocol Guidance**: Server `instructions`, tool descriptions, prompt messages, and skill playbooks instruct LLM agents to treat demarcated text strictly as passive data.
 
 ### Batch Rate Limits & Input Sanitization
-- **Batch Size Capping**: All 18 multi-package analysis tools enforce a maximum limit of 25 package names per request (`PackageListSchema`).
-- **Search Query Sanitization**: `npmSearch` enforces a 100-character cap on `query` (`SearchQuerySchema`) and filters control characters (`\0`, `\r`, `\n`, `\t`).
+- **Batch Size Capping**: All 18 multi-package tools enforce `PackageListSchema` (`1` to `25` packages per request).
+- **Search Query Sanitization**: `npmSearch` enforces `SearchQuerySchema` (trimmed, `1` to `100` characters, rejecting `\0`, `\r`, `\n`, and `\t`).
+- **Identifier Validation**: `isValidNpmPackageName`, `isValidGitHubSlug`, and `decodePackageVariable` reject malformed package names, invalid GitHub slugs, and invalid version characters (`\s`, `\0`, `/`, `?`, `#`).
+
+---
 
 ## Modular Architecture (`src/`)
+
+The core runtime is split so the Streamable HTTP entrypoint (`src/http.ts`) and shared server modules stay free of `node:*` built-ins and `node-fetch`:
+
 ```mermaid
 flowchart TD
-    Client[MCP v2 Client] <-->|MCP JSON-RPC| Transport[Stdio / HTTP Transport]
-    Transport <--> Server[src/server.ts createServer]
-    
-    subgraph Modular Server Core
+    StdioClient[STDIO MCP Client] <-->|JSON-RPC over stdio| Index[index.ts Node Entrypoint]
+    HttpClient[HTTP / Workers Client] <-->|Streamable HTTP / SSE| HttpEntry[src/http.ts createMcpHttpHandler]
+
+    Index --> NodeRuntime[src/core/node-runtime.ts & node-lockfile-cache.ts]
+    Index --> Server[src/server.ts createMcpServer]
+    HttpEntry --> Server
+
+    subgraph Runtime-Agnostic Server Core
         Server --> ToolsReg[src/tools/index.ts]
         Server --> ResReg[src/resources/index.ts]
         Server --> PromptReg[src/prompts/index.ts]
+        Server --> SkillsReg[src/skills/index.ts]
+        Server --> Context[src/core/context.ts]
         Server --> Config[src/config.ts]
-        Server --> Cache[src/cache.ts FIFO Cache]
+        Server --> Cache[src/cache.ts]
     end
-    
-    subgraph Handlers Layer
-        ToolsReg --> Handlers[src/handlers/index.ts]
-        Handlers --> Registry[NPM Registry API]
-        Handlers --> DepsDev[Google deps.dev / OSV.dev]
-        Handlers --> NPMS[npms.io API]
-        Handlers --> GitHub[GitHub API / Scorecard]
+
+    subgraph Modular Handlers Layer
+        ToolsReg --> HandlersCommon[src/handlers/common.ts]
+        ToolsReg --> HandlersReg[src/handlers/registry.ts]
+        ToolsReg --> HandlersDeps[src/handlers/dependencies.ts]
+        ToolsReg --> HandlersMetrics[src/handlers/metrics.ts]
+        ToolsReg --> HandlersSec[src/handlers/security.ts]
     end
+
+    HandlersReg --> RegistryAPI[NPM Registry & CDN]
+    HandlersDeps --> DepsDevAPI[Google api.deps.dev]
+    HandlersMetrics --> BundlephobiaAPI[Bundlephobia & Downloads API]
+    HandlersSec --> OsvAPI[OSV.dev & GitHub API]
 ```
 
-## Features & Capabilities
+---
 
-### 1. Dual Output Protocol (`structuredContent` + `content`)
-Every tool handler call processes inputs through Zod validation (`inputSchema` and `outputSchema`) and wraps responses using `withStructuredOutput`. The client receives both:
-- `content`: Human-readable stringified JSON formatted text item.
-- `structuredContent`: Deserialized native JSON object matching the tool's `outputSchema`.
+## Cross-Cutting Capabilities
 
-### 2. Embedded Vector SVG Data URI Icons
-All registered tools, resources, and prompts expose pre-rendered SVG Data URIs (`data:image/svg+xml`) in their `icons` array for rich presentation in modern MCP UI clients.
+### 1. Dual Output Protocol (`content` + `structuredContent`) & `ResourceLink`
+Every tool validates inputs via Zod (`inputSchema`), produces typed JSON matching `outputSchema`, and populates both `content[0].text` and `structuredContent` via `withStructuredOutput`.
+- **Additive `resource_link` blocks**: `npmLatest` (`manifest`), `npmDeps` (`deps`), `npmPackageReadme` (`readme`), `npmVulnerabilities` (`security`), and `npmRepoStats` (`security`) append `resource_link` entries to `content` for each successfully resolved package.
+- **Context Budget Controls**: `npmDeps` and `npmPackageReadme` accept `includeFullContent?: boolean` (default `true`). When set to `false`, large inline payloads (`transitiveGraph` / `readme`) are omitted (`contentOmitted: true`, `resourceUri` set) so clients can fetch `npm://package/{name}/deps` or `npm://package/{name}/readme` on demand.
 
-### 3. Context Diagnostics Logging
-Handlers issue real-time diagnostic logs (`info`) using `ctx.mcpReq.log` during execution.
+### 2. Structured Stderr Logging, Progress Notifications & Cancellation (`AbortSignal`)
+- **Stderr Logging (`defaultStderrLogger` / `createStderrLogger`)**: All diagnostics write strictly to `stderr` (`[LEVEL] message {"traceId": "..."}`) so `stdout` JSON-RPC framing is never corrupted. `extractTraceId` propagates `traceparent` from `ctx.mcpReq.envelope` or `ctx.mcpReq._meta`.
+- **Progress Notifications (`notifications/progress`)**: When a caller provides `_meta.progressToken`, `runBatchWithProgress` emits incremental progress notifications (`1/N .. N/N`) and `npmSearch` emits `1/1` upon completion.
+- **Cooperative Cancellation (`ctx.mcpReq.signal`)**: The request `AbortSignal` propagates through batch loops, `resolveVersionIfShorthand`, `fetchWithRetry`, concurrency limiter queues (`createConcurrencyLimiter`, `5` concurrent slots), and backoff sleeps. Upstream `Retry-After` headers are capped at `30_000` ms (`30s`).
 
-### 4. Indirect Prompt Injection Safeguards (OWASP LLM01)
-All tools returning raw 3rd-party Markdown/text (`npmPackageReadme`, `npmChangelogAnalysis`) implement Defense-in-Depth safeguards:
-- **XML Demarcation**: Wraps raw external text inside `<untrusted_external_content source="..." package="..." type="...">` tags.
-- **Metadata Flags (`_meta`)**: Attaches `_meta.untrustedExternalContent = true` and `_meta.sources` arrays to response content.
-- **Tool & Prompt Directives**: Tool schemas and prompts explicitly instruct consuming models to process content strictly as passive data.
+### 3. Embedded Vector SVG Data URI Icons
+All 19 tools, static resources, resource templates, and prompts expose SVG Data URIs (`data:image/svg+xml;utf8,...`) in their `icons` array (`src/icons.ts`).
 
-### 5. Smart SemVer Version Resolution
-All package version querying tools (`npmDeprecated`, `npmLatest`, `npmDeps`, `npmTypes`, `npmPackageReadme`, `npmLicenseCompatibility`, `npmCompare`) implement 4-step SemVer resolution:
-- Automatically resolves major version shorthands (`express@2`), version prefixes (`v4`), wildcard sub-versions (`4.x`), and SemVer ranges (`^4`, `~4.18`) to the highest matching release.
-- Avoids registry 404 errors when an exact SemVer string is omitted.
-- Caches abbreviated packument lookups (`Accept: application/vnd.npm.install-v1+json`) for maximum performance.
+### 4. Smart SemVer Version Resolution & Bundlephobia Fallback
+- **4-Step SemVer Resolution (`src/utils/version-resolver.ts`)**: Resolves dist-tags, exact versions, shorthands/ranges (`express@2`, `express@v4`, `zod@3.x`, `react@^18`, `lodash@~4.17`), and falls back to `latest` against cached abbreviated packuments (`Accept: application/vnd.npm.install-v1+json`).
+- **Bundle Size Fallback (`npmSize`)**: Queries Bundlephobia with an `8_000` ms timeout and `1` retry; on error or timeout, falls back to the npm registry manifest (`dist.unpackedSize`, `dist.fileCount`) and sets `sizeSource: "npm-registry-fallback"` with `gzipInKb: null`.
 
 ---
 
-## Resources Specification
+## Resources & ResourceTemplates Specification
 
-### `doc://server/readme`
-- **Content-Type**: `text/markdown`
-- **Description**: Main NPM Sentinel MCP server README documentation.
-- **Icon**: SVG Document Data URI.
+### Static Resources (3)
 
-### `doc://mcp/specification`
-- **Content-Type**: `text/plain`
-- **Description**: Complete Model Context Protocol technical specification (`llms-full.txt`).
-- **Icon**: SVG Document Data URI.
+#### `serverReadme` (`doc://server/readme`)
+- **MIME Type**: `text/markdown`
+- **CacheHint**: `{ ttlMs: 3_600_000, cacheScope: "public" }`
+- **Annotations**: `{ audience: ["assistant"], priority: 0.8 }`
+- **Description**: Main documentation and usage guide (`README.md`).
+
+#### `serverMethodology` (`doc://server/methodology`)
+- **Title**: `NPM Sentinel Scoring & Methodology`
+- **MIME Type**: `text/markdown`
+- **CacheHint**: `{ ttlMs: 3_600_000, cacheScope: "public" }`
+- **Annotations**: `{ audience: ["assistant"], priority: 0.9 }`
+- **Description**: Embedded in-memory reference (requires zero filesystem access) documenting `getLocalPackageMetrics` formula weights, `npmSize` fallback rules, `npmVulnerabilities` OSV/sibling filtering, OpenSSF Scorecard `score: -1` semantics, context budget controls, and OWASP LLM01 handling.
+
+#### `mcpSpecification` (`doc://mcp/specification`)
+- **MIME Type**: `text/plain`
+- **CacheHint**: `{ ttlMs: 3_600_000, cacheScope: "public" }`
+- **Annotations**: `{ audience: ["assistant"], priority: 0.3 }`
+- **Description**: Full protocol and technical specification (`llms-full.txt`).
+
+### Dynamic ResourceTemplates (5 Total)
+
+All 4 `npm://package/{name}/...` templates support `completion/complete` for `{name}` via `searchNpmPackageCompletions`, emit `{ ttlMs: 300_000, cacheScope: "public" }`, and accept URL-encoded `@version` suffixes and scoped packages inside `{name}` (e.g., `npm://package/zod%403.24.0/manifest`, `npm://package/%40scope%2Fpkg%401.2.0/security`).
+
+#### 1. `packageManifest` (`npm://package/{name}/manifest`)
+- **MIME Type**: `application/json`
+- **JSON Structure**:
+```typescript
+interface PackageManifestResource {
+  package: string;
+  version: string;
+  versionQueried: string;
+  description: string | null;
+  author: string | null;
+  license: string | null;
+  homepage: string | null;
+  repositoryUrl: string | null;
+  bugsUrl: string | null;
+  dependenciesCount: number;
+  devDependenciesCount: number;
+  peerDependenciesCount: number;
+  distTags: Record<string, string> | null;
+  dist: Record<string, unknown> | null;
+  types: {
+    hasTypes: boolean;
+    typesSource: 'built-in' | 'definitely-typed' | 'none';
+    typesPath: string | null;
+    typesPackage: {
+      name: string;
+      version: string | null;
+      isAvailable: boolean;
+    } | null;
+  };
+}
+```
+
+#### 2. `packageSecurity` (`npm://package/{name}/security`)
+- **MIME Type**: `application/json`
+- **JSON Structure**:
+```typescript
+interface PackageSecurityResource {
+  package: string;
+  resolvedPackage: string;
+  versionQueried: string;
+  vulnerabilities: {
+    status: 'ok' | 'error';
+    error: string | null;
+    summary: string | null;
+    vulnerableEntriesCount: number;
+    results: Array<{
+      package?: string;
+      isDependency?: boolean;
+      count?: number;
+      status?: string;
+      vulnerabilities?: unknown[];
+    }>;
+  };
+  deprecation: {
+    status: 'ok' | 'unavailable';
+    error: string | null;
+    isPackageDeprecated: boolean | null;
+    packageDeprecationMessage: string | null;
+    deprecatedDependenciesCount: number;
+    deprecatedDependencies: Array<{
+      scope: 'direct' | 'development' | 'peer';
+      name: string;
+      version: string;
+      deprecationMessage: string | null;
+    }>;
+    dependencySummary: {
+      totalDependencies: number;
+      unverifiableDependencies: number;
+      message: string;
+    } | null;
+  };
+  repository: {
+    status: string;
+    repositoryUrl: string | null;
+    githubRepoUrl: string | null;
+    stars: number | null;
+    forks: number | null;
+    openIssues: number | null;
+    scorecard: {
+      overallScore: number;
+      checks: Array<{ name: string; score: number; reason: string }>;
+    } | null;
+    error: string | null;
+  };
+}
+```
+
+#### 3. `packageReadme` (`npm://package/{name}/readme`)
+- **MIME Type**: `text/markdown`
+- **Description**: On-demand README Markdown content (`includeFullContent: true`), demarcated with `<untrusted_external_content>`.
+
+#### 4. `packageDeps` (`npm://package/{name}/deps`)
+- **MIME Type**: `application/json`
+- **Description**: On-demand full item JSON from `handleNpmDeps` (`includeFullContent: true`), including `transitiveGraph`.
+
+#### 5. Skills Template (`skill://{+path}`)
+- Registered by `SkillsExtension` (`@modelcontextprotocol/server/ext/skills`) when `enableSkills: true`.
 
 ---
 
-## Prompts Specification
+## Prompts Specification (4 Prompts with `completable` Arguments)
 
-### `analyze-package`
-- **Description**: Generates an interactive prompt payload for deep AI analysis of an NPM package including security, performance, dependencies, and health metrics.
+### 1. `analyze-package`
+- **Description**: `Analyze an NPM package for security and quality`
 - **Arguments**:
-  - `package` (string, required): Name of the NPM package to analyze.
-- **Icon**: SVG Security Data URI.
+  - `package` (`string`, required): `completable` npm package name search.
+  - `focus` (`string`, optional): `completable` enum (`all`, `security`, `dependencies`, `performance`, `types`; default `all`).
+
+### 2. `audit-supply-chain`
+- **Description**: `Run a deep supply-chain security audit on an npm package and its transitive tree`
+- **Arguments**:
+  - `package` (`string`, required): `completable` package name (or `name@version`).
+  - `environment` (`string`, optional): `completable` enum (`production-backend`, `frontend-browser`, `cli-tooling`, `library`; default `production-backend`).
+
+### 3. `evaluate-migration`
+- **Description**: `Evaluate replacing a current npm package against candidate alternatives`
+- **Arguments**:
+  - `currentPackage` (`string`, required): `completable` npm package name search.
+  - `candidates` (`string`, optional): `completable` comma-separated candidate packages with deduplication.
+  - `priority` (`string`, optional): `completable` enum (`balanced`, `bundle-size`, `typescript`, `maintenance`, `popularity`; default `balanced`).
+
+### 4. `triage-new-dependency`
+- **Description**: `Pre-install vetting gate for candidate npm packages before running npm install`
+- **Arguments**:
+  - `packages` (`string`, required): `completable` comma-separated packages (up to 25) with deduplication.
+  - `projectLicense` (`string`, optional): `completable` enum (`MIT`, `Apache-2.0`, `ISC`, `BSD-3-Clause`, `GPL-3.0`, `UNLICENSED`; default `MIT`).
+
+---
+
+## Skills Specification (`SEP-2640` / `io.modelcontextprotocol/skills`)
+
+Enabled by default (`enableSkills: true`) using `SkillsExtension` in `strict: true` mode backed by in-memory `memorySkillFiles` (lazy `crypto.subtle` digest computation for Cloudflare Workers compatibility) and `{ ttlMs: 3_600_000, cacheScope: "public" }`.
+
+- **Capabilities**: `extensions["io.modelcontextprotocol/skills"] = { directoryRead: true }`
+- **Supported JSON-RPC Methods**:
+  - `skills/list` (cursor-paginated)
+  - `skills/get` (`uri: "skill://<name>/SKILL.md"`, returns frontmatter + `resources[]` with `sha256:...` digests)
+  - `resources/directory/read` (`uri: "skill://<name>"` or `"skill://<name>/references"`, returns `Resource` entries including `inode/directory` subdirectories with cursor pagination)
+  - `resources/read` (`uri: "skill://<name>/SKILL.md"` or `"skill://<name>/references/<file>.md"`; reading a directory URI directly throws `ResourceNotFoundError` `-32602`)
+
+### Embedded Skills Catalog (4 Skills)
+
+1. **`npm-security-audit`**
+   - `skill://npm-security-audit/SKILL.md`
+   - `skill://npm-security-audit/references/security-signals.md`
+2. **`npm-migration-evaluation`**
+   - `skill://npm-migration-evaluation/SKILL.md`
+   - `skill://npm-migration-evaluation/references/migration-matrix.md`
+3. **`npm-dependency-health`**
+   - `skill://npm-dependency-health/SKILL.md`
+   - `skill://npm-dependency-health/references/scoring-and-licenses.md`
+4. **`npm-package-triage`**
+   - `skill://npm-package-triage/SKILL.md`
+   - `skill://npm-package-triage/references/triage-checklist.md`
 
 ---
 
 ## Tool Specifications (19 Tools)
 
-All tools accept an optional `ignoreCache: true` parameter and return standardized responses.
+All multi-package tools accept `packages: string[]` (`1..25`) and `ignoreCache?: boolean`.
 
-### Standard Error Format (e.g. Empty Array `packages: []` or Invalid Input)
+### Standard Top-Level Error Format (e.g., Empty Array `packages: []` or Handler Exception)
 ```json
 {
   "queryPackages": [],
   "results": [],
   "status": "error",
   "error": "No package names provided in request",
-  "message": "The packages parameter must contain at least one package name."
+  "message": "The packages parameter for npmVersions must contain at least one package name."
 }
 ```
+(Handlers that throw on empty `packages` return `{ results: [], error: string }` or `{ queryPackages, results: [], error: string }` with `isError: true`.)
 
 ---
 
 #### 1. `npmLatest`
+Emits additive `resource_link` (`npm://package/{encoded}/manifest`) in `content`.
 ```typescript
 interface NpmLatestInput {
   packages: string[];
   ignoreCache?: boolean;
 }
 
-interface LatestVersionResult {
+interface NpmLatestItem {
   packageInput: string;
   packageName: string;
   versionQueried: string;
-  status: 'success' | 'error';
-  data?: {
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    name: string;
     version: string;
-    description: string;
-    license: string;
-    homepage: string;
-    repository: any;
-    dependencies: Record<string, string>;
-    integrity: string;
-    tarball: string;
-    distTags: Record<string, string>;
-  };
+    description: string | null;
+    author: string | null;
+    license: string | null;
+    homepage: string | null;
+    repositoryUrl: string | null;
+    bugsUrl: string | null;
+    dependenciesCount: number;
+    devDependenciesCount: number;
+    peerDependenciesCount: number;
+    dist: {
+      shasum?: string;
+      tarball?: string;
+      integrity?: string;
+      unpackedSize?: number;
+      fileCount?: number;
+      [key: string]: unknown;
+    } | null;
+    types: string | null;
+  } | null;
+  message: string;
+}
+
+interface NpmLatestOutput {
+  results: NpmLatestItem[];
 }
 ```
 
@@ -139,36 +334,56 @@ interface NpmVersionsInput {
   ignoreCache?: boolean;
 }
 
-interface VersionsResult {
+interface NpmVersionsItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
     allVersions: string[];
     tags: Record<string, string>;
-    latestVersionTag: string;
-  };
+    latestVersionTag: string | null;
+  } | null;
+  message: string;
+}
+
+interface NpmVersionsOutput {
+  results: NpmVersionsItem[];
 }
 ```
 
 #### 3. `npmDeps`
+Emits additive `resource_link` (`npm://package/{encoded}/deps`) in `content`.
 ```typescript
 interface NpmDepsInput {
   packages: string[];
   ignoreCache?: boolean;
+  includeFullContent?: boolean; // default: true
 }
 
-interface NpmDepsResult {
-  packageInput: string;
-  packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    directDependencies: Record<string, string>;
-    devDependencies: Record<string, string>;
-    peerDependencies: Record<string, string>;
+interface DependencyEntry {
+  name: string;
+  version: string;
+}
+
+interface NpmDepsItem {
+  package: string;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    dependencies: DependencyEntry[];
+    devDependencies: DependencyEntry[];
+    peerDependencies: DependencyEntry[];
     transitiveCount: number;
-    transitiveDependenciesList: string[];
-  };
+    transitiveGraph?: DependencyEntry[]; // present when includeFullContent !== false
+    contentOmitted?: true; // present when includeFullContent === false
+    resourceUri?: string; // present when includeFullContent === false
+  } | null;
+  message: string;
+}
+
+interface NpmDepsOutput {
+  results: NpmDepsItem[];
 }
 ```
 
@@ -179,62 +394,95 @@ interface NpmTypesInput {
   ignoreCache?: boolean;
 }
 
-interface NpmTypesResult {
-  packageInput: string;
-  packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    hasNativeTypes: boolean;
-    definitelyTypedPackage: string | null;
-    hasDefinitelyTyped: boolean;
-    tsStatus: 'native' | 'definitely-typed' | 'none';
-  };
+interface NpmTypesItem {
+  package: string;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    mainPackage: {
+      name: string;
+      version: string;
+      hasBuiltInTypes: boolean;
+      typesPath: string | null;
+    };
+    typesPackage: {
+      name: string;
+      version: string | null;
+      isAvailable: boolean;
+    };
+  } | null;
+  message: string;
+}
+
+interface NpmTypesOutput {
+  results: NpmTypesItem[];
 }
 ```
 
 #### 5. `npmSize`
+Queries Bundlephobia (`8s` timeout, `maxRetries: 1`) with automatic fallback to npm registry `dist.unpackedSize`.
 ```typescript
 interface NpmSizeInput {
   packages: string[];
   ignoreCache?: boolean;
 }
 
-interface NpmSizeResult {
-  packageInput: string;
-  packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    unpackedSize: number;
-    fileCount: number;
-    sizeFormatted: string;
-  };
+interface NpmSizeItem {
+  package: string;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    name: string;
+    version: string;
+    sizeInKb: number;
+    gzipInKb: number | null; // null when sizeSource === 'npm-registry-fallback'
+    dependencyCount: number;
+    unpackedSizeBytes?: number; // present on npm-registry-fallback
+    fileCount?: number | null; // present on npm-registry-fallback
+    sizeSource: 'bundlephobia' | 'npm-registry-fallback';
+  } | null;
+  message: string;
+}
+
+interface NpmSizeOutput {
+  results: NpmSizeItem[];
 }
 ```
 
 #### 6. `npmVulnerabilities`
+Scans root packages, `deps.dev` transitive dependencies, and `ECOSYSTEM_MAP` siblings via `api.osv.dev/v1/querybatch`. Emits additive `resource_link` (`npm://package/{encoded}/security`). Transitive dependencies with `0` vulnerabilities are omitted from `results`.
 ```typescript
 interface NpmVulnerabilitiesInput {
   packages: string[];
   ignoreCache?: boolean;
 }
 
-interface VulnerabilityAdvisory {
+interface VulnerabilityDetail {
   id: string;
   summary: string;
-  details: string;
-  severity: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+  severity: string;
+  references: string[];
   aliases: string[];
+  modified?: string;
+  published?: string;
+  affected?: unknown[];
 }
 
-interface NpmVulnerabilitiesResult {
-  packageInput: string;
-  packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    vulnerabilityCount: number;
-    scannedPackagesCount: number;
-    advisories: VulnerabilityAdvisory[];
-  };
+interface NpmVulnerabilityEntry {
+  package: string;
+  isDependency?: boolean;
+  vulnerabilities?: VulnerabilityDetail[];
+  count?: number;
+  status: 'secure' | 'vulnerable' | 'error';
+  source?: 'cache';
+  error?: string | null;
+  data?: null;
+  message?: string;
+}
+
+interface NpmVulnerabilitiesOutput {
+  summary: string;
+  results: NpmVulnerabilityEntry[];
 }
 ```
 
@@ -242,18 +490,37 @@ interface NpmVulnerabilitiesResult {
 ```typescript
 interface NpmTrendsInput {
   packages: string[];
-  period?: 'last-week' | 'last-month' | 'last-year';
+  period?: 'last-week' | 'last-month' | 'last-year'; // default: 'last-month'
   ignoreCache?: boolean;
 }
 
-interface NpmTrendsResult {
+interface NpmTrendsItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    period: string;
-    totalDownloads: number;
-    downloads: Array<{ day: string; downloads: number }>;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    downloads: number;
+    period: 'last-week' | 'last-month' | 'last-year';
+    startDate: string;
+    endDate: string;
+    averageDailyDownloads: number;
+  } | null;
+  message?: string;
+}
+
+interface NpmTrendsOutput {
+  query: {
+    packagesInput: string[];
+    periodUsed: 'last-week' | 'last-month' | 'last-year';
+  };
+  results: NpmTrendsItem[];
+  summary: {
+    totalPackagesProcessed: number;
+    totalSuccessful: number;
+    totalFailed: number;
+    overallTotalDownloads: number;
+    overallAverageDailyDownloads: number;
   };
 }
 ```
@@ -265,16 +532,31 @@ interface NpmCompareInput {
   ignoreCache?: boolean;
 }
 
-interface NpmCompareResult {
-  packagesCompared: string[];
-  metrics: Array<{
+interface NpmCompareItem {
+  packageInput: string;
+  packageName: string;
+  versionQueried: string;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
     name: string;
     version: string;
-    monthlyDownloads: number;
-    score: number;
-    license: string;
-    hasTypes: boolean;
-  }>;
+    description: string | null;
+    license: string | null;
+    dependenciesCount: number;
+    devDependenciesCount: number;
+    peerDependenciesCount: number;
+    monthlyDownloads: number | null;
+    publishDate: string | null;
+    repositoryUrl: string | null;
+  } | null;
+  message?: string;
+}
+
+interface NpmCompareOutput {
+  queryPackages: string[];
+  results: NpmCompareItem[];
+  message: string;
 }
 ```
 
@@ -285,70 +567,157 @@ interface NpmMaintainersInput {
   ignoreCache?: boolean;
 }
 
-interface NpmMaintainersResult {
+interface NpmMaintainersItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    maintainers: Array<{ name: string; email?: string; url?: string }>;
-  };
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    maintainers: Array<{
+      name: string;
+      email: string | null;
+      url: string | null;
+    }>;
+    maintainersCount: number;
+  } | null;
+  message?: string;
+}
+
+interface NpmMaintainersOutput {
+  queryPackages: string[];
+  results: NpmMaintainersItem[];
+  message: string;
 }
 ```
 
 #### 10. `npmScore`
+Powered locally by `getLocalPackageMetrics` (npm registry + npm downloads API + `deps.dev`).
 ```typescript
 interface NpmScoreInput {
   packages: string[];
   ignoreCache?: boolean;
 }
 
-interface NpmScoreResult {
+interface NpmScoreItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    finalScore: number;
-    quality: number;
-    popularity: number;
-    maintenance: number;
-    scorecard?: any;
-  };
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    analyzedAt: string;
+    versionInScore: string;
+    score: {
+      final: number;
+      detail: {
+        quality: number;
+        popularity: number;
+        maintenance: number;
+      };
+    };
+    packageInfoFromScore: {
+      name: string;
+      version: string;
+      description: string | null;
+    };
+    npmStats: {
+      downloadsLastMonth: number;
+      starsCount: number;
+    };
+    githubStats: {
+      starsCount: number;
+      forksCount: number;
+      subscribersCount: number;
+      issues: {
+        count: number;
+        openCount: number;
+      };
+    } | null;
+    scorecard?: {
+      overallScore: number;
+      checks: Array<{ name: string; score: number; reason: string }>;
+    };
+  } | null;
+  message?: string;
+}
+
+interface NpmScoreOutput {
+  queryPackages: string[];
+  results: NpmScoreItem[];
+  message: string;
 }
 ```
 
 #### 11. `npmPackageReadme`
+Emits additive `resource_link` (`npm://package/{encoded}/readme`) in `content` and sets `_meta.untrustedExternalContent = true`.
 ```typescript
 interface NpmPackageReadmeInput {
   packages: string[];
   ignoreCache?: boolean;
+  includeFullContent?: boolean; // default: true
 }
 
-interface NpmPackageReadmeResult {
+interface NpmPackageReadmeItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    readme: string;
-  };
+  versionQueried: string | undefined;
+  versionFetched: string | null;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    readme: string | null; // wrapped in <untrusted_external_content>; null when includeFullContent === false
+    hasReadme: boolean;
+    readmeSource: 'registry' | 'cdn' | null;
+    contentOmitted?: true;
+    resourceUri?: string;
+  } | null;
+  message?: string;
+}
+
+interface NpmPackageReadmeOutput {
+  queryPackages: string[];
+  results: NpmPackageReadmeItem[];
+  message: string;
 }
 ```
 
 #### 12. `npmSearch`
+Emits `notifications/progress` (`1/1`) when `progressToken` is supplied.
 ```typescript
 interface NpmSearchInput {
-  query: string;
-  limit?: number;
+  query: string; // 1..100 chars, no control chars
+  limit?: number; // 1..50, default: 10
+  ignoreCache?: boolean;
 }
 
-interface NpmSearchResult {
-  total: number;
+interface NpmSearchOutput {
+  query: string;
+  limitUsed: number;
+  totalResults: number;
+  resultsCount: number;
   results: Array<{
     name: string;
     version: string;
-    description: string;
-    score: number;
+    description: string | null;
     keywords: string[];
+    publisher: { username: string; email: string | null } | null;
+    date: string | null;
+    links: {
+      npm: string | null;
+      homepage: string | null;
+      repository: string | null;
+      bugs: string | null;
+    };
+    score: {
+      final: number;
+      detail: {
+        quality: number;
+        popularity: number;
+        maintenance: number;
+      };
+    };
+    searchScore: number;
   }>;
+  message: string;
 }
 ```
 
@@ -359,33 +728,75 @@ interface NpmLicenseCompatibilityInput {
   ignoreCache?: boolean;
 }
 
-interface NpmLicenseCompatibilityResult {
-  packagesAnalysed: Array<{ name: string; license: string }>;
-  isCompatible: boolean;
-  compatibilityDetails: string;
+interface NpmLicenseCompatibilityItem {
+  packageInput: string;
+  packageName: string;
+  versionQueried: string;
+  versionFetched: string | null;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    license: string;
+  } | null;
+  message?: string;
+}
+
+interface NpmLicenseCompatibilityOutput {
+  queryPackages: string[];
+  results: NpmLicenseCompatibilityItem[];
+  analysis: {
+    summary: string;
+    warnings: string[];
+    uniqueLicensesFound: string[];
+  };
+  message: string;
 }
 ```
 
 #### 14. `npmRepoStats`
+Emits additive `resource_link` (`npm://package/{encoded}/security`) in `content`.
 ```typescript
 interface NpmRepoStatsInput {
   packages: string[];
   ignoreCache?: boolean;
 }
 
-interface NpmRepoStatsResult {
+interface NpmRepoStatsItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    stars: number;
-    forks: number;
-    openIssues: number;
+  status:
+    | 'success'
+    | 'no_repo_found'
+    | 'not_github_repo'
+    | 'error'
+    | 'success_cache'
+    | 'no_repo_found_cache'
+    | 'not_github_repo_cache';
+  error: string | null;
+  data: {
+    githubRepoUrl?: string;
+    repositoryUrl?: string; // present for not_github_repo or deps.dev failure
+    stars?: number;
+    forks?: number;
+    openIssues?: number;
+    watchers?: number;
+    createdAt?: string | null;
+    updatedAt?: string | null;
+    defaultBranch?: string | null;
+    hasWiki?: boolean | null;
+    topics?: string[];
     scorecard?: {
       overallScore: number;
-      checks: Array<{ name: string; score: number }>;
+      checks: Array<{ name: string; score: number; reason: string }>;
     };
-  };
+  } | null;
+  message: string;
+}
+
+interface NpmRepoStatsOutput {
+  queryPackages: string[];
+  results: NpmRepoStatsItem[];
+  message: string;
 }
 ```
 
@@ -396,32 +807,87 @@ interface NpmDeprecatedInput {
   ignoreCache?: boolean;
 }
 
-interface NpmDeprecatedResult {
-  packageInput: string;
-  packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    isDeprecated: boolean;
-    deprecationReason: string | null;
-  };
+interface DeprecatedDependencyEntry {
+  name: string;
+  version: string;
+  lookedUpAs: string;
+  isDeprecated: boolean;
+  deprecationMessage: string | null;
+  statusMessage: string;
+}
+
+interface NpmDeprecatedItem {
+  package: string;
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    isPackageDeprecated: boolean;
+    packageDeprecationMessage: string | null;
+    dependencies: {
+      direct: DeprecatedDependencyEntry[];
+      development: DeprecatedDependencyEntry[];
+      peer: DeprecatedDependencyEntry[];
+    };
+    dependencySummary: {
+      totalDependencies: number;
+      unverifiableDependencies: number;
+      message: string;
+    };
+  } | null;
+  message: string;
+}
+
+interface NpmDeprecatedOutput {
+  results: NpmDeprecatedItem[];
 }
 ```
 
 #### 16. `npmChangelogAnalysis`
+Sets `_meta.untrustedExternalContent = true` and wraps `changelogContent` (up to 50 lines) inside `<untrusted_external_content>`.
 ```typescript
 interface NpmChangelogAnalysisInput {
   packages: string[];
   ignoreCache?: boolean;
 }
 
-interface NpmChangelogAnalysisResult {
+interface NpmChangelogAnalysisItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
-    hasChangelog: boolean;
-    releases: Array<{ tag_name: string; name: string; published_at: string; source: string }>;
-  };
+  versionQueried?: string;
+  status:
+    | 'success'
+    | 'no_changelog_found'
+    | 'no_repo_found'
+    | 'not_github_repo'
+    | 'error'
+    | 'success_cache'
+    | 'no_changelog_found_cache'
+    | 'no_repo_found_cache'
+    | 'not_github_repo_cache';
+  error: string | null;
+  data: {
+    repositoryUrl: string;
+    changelogSourceUrl?: string | null;
+    changelogContent?: string | null;
+    hasChangelogFile?: boolean;
+    githubReleases?: Array<{
+      tag_name: string | null;
+      name: string | null;
+      published_at: string | null;
+      source: 'github-api' | 'npm-registry';
+    }>;
+    npmVersionHistory?: {
+      totalVersions: number;
+      latestVersion: string | null;
+      firstVersion: string | null;
+    };
+  } | null;
+  message: string;
+}
+
+interface NpmChangelogAnalysisOutput {
+  queryPackages: string[];
+  results: NpmChangelogAnalysisItem[];
 }
 ```
 
@@ -432,19 +898,22 @@ interface NpmAlternativesInput {
   ignoreCache?: boolean;
 }
 
-/**
- * Filter Algorithm:
- * 1. Extracts functional domain keywords (excluding brand keywords).
- * 2. Queries registry by domain keywords.
- * 3. Applies strict candidate filter (excludes same package, @types/, ecosystem plugins prefixed with name).
- * 4. Returns top 5 distinct alternative packages.
- */
-interface NpmAlternativesResult {
+interface NpmAlternativesItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'no_alternatives_found' | 'error';
-  data?: {
-    originalPackageStats: { name: string; monthlyDownloads: number; keywords: string[] };
+  status:
+    | 'success'
+    | 'no_alternatives_found'
+    | 'error'
+    | 'success_cache'
+    | 'no_alternatives_found_cache';
+  error: string | null;
+  data: {
+    originalPackageStats: {
+      name: string;
+      monthlyDownloads: number;
+      keywords: string[];
+    };
     alternatives: Array<{
       name: string;
       description: string | null;
@@ -454,7 +923,13 @@ interface NpmAlternativesResult {
       repositoryUrl: string | null;
       keywords: string[];
     }>;
-  };
+  } | null;
+  message: string;
+}
+
+interface NpmAlternativesOutput {
+  queryPackages: string[];
+  results: NpmAlternativesItem[];
 }
 ```
 
@@ -465,13 +940,22 @@ interface NpmQualityInput {
   ignoreCache?: boolean;
 }
 
-interface NpmQualityResult {
+interface NpmQualityItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    analyzedAt: string;
+    versionInScore: string;
     qualityScore: number;
-  };
+  } | null;
+  message?: string;
+}
+
+interface NpmQualityOutput {
+  queryPackages: string[];
+  results: NpmQualityItem[];
 }
 ```
 
@@ -482,13 +966,22 @@ interface NpmMaintenanceInput {
   ignoreCache?: boolean;
 }
 
-interface NpmMaintenanceResult {
+interface NpmMaintenanceItem {
   packageInput: string;
   packageName: string;
-  status: 'success' | 'error';
-  data?: {
+  status: 'success' | 'success_cache' | 'error';
+  error: string | null;
+  data: {
+    analyzedAt: string;
+    versionInScore: string;
     maintenanceScore: number;
-  };
+  } | null;
+  message?: string;
+}
+
+interface NpmMaintenanceOutput {
+  queryPackages: string[];
+  results: NpmMaintenanceItem[];
 }
 ```
 
@@ -496,12 +989,61 @@ interface NpmMaintenanceResult {
 
 ## Web Standard Streamable HTTP & Cloudflare Workers Integration
 
-The `@nekzus/mcp-server/http` module exports `createMcpHttpHandler` and `WebStandardStreamableHTTPServerTransport` for serverless deployments (Cloudflare Workers, Hono, Express, Fastify, Next.js API routes) requiring official Web Standard Streamable HTTP transport under MCP v2:
+The `@nekzus/mcp-server/http` entrypoint exports `createMcpHttpHandler` and SDK HTTP transport/security helpers with zero Node-only dependencies. Each handler instance isolates its own `npmRegistryUrl` and `CachePort` (defaulting to `createMemoryCache()`), avoiding shared global state across concurrent instances.
 
+### `StreamableHttpHandlerOptions` Interface
+```typescript
+interface StreamableHttpHandlerOptions {
+  npmRegistryUrl?: string;
+  legacy?: 'stateless' | 'reject'; // default: 'stateless'
+  responseMode?: PerRequestResponseMode;
+  keepAliveMs?: number;
+  maxRequestBodySize?: number;
+  onerror?: (error: Error) => void;
+  cache?: CachePort;
+  logger?: Logger;
+  jsonSchemaValidator?: jsonSchemaValidator;
+  allowedHosts?: string[];
+  allowedOrigins?: string[];
+  bearerAuth?: VerifyBearerTokenOptions;
+  docs?: {
+    readmeText?: string;
+    mcpSpecText?: string;
+    loadDoc?: (filename: string) => string | undefined | Promise<string | undefined>;
+  };
+  version?: string;
+  enableSkills?: boolean; // default: true
+}
+```
+
+### Cloudflare Workers Example
 ```typescript
 import { createMcpHttpHandler } from '@nekzus/mcp-server/http';
+import { CfWorkerJsonSchemaValidator } from '@modelcontextprotocol/server/validators/cf-worker';
+import readmeText from './README.md';
+import mcpSpecText from './llms-full.txt';
 
-const handleMcpRequest = createMcpHttpHandler();
+const handleMcpRequest = createMcpHttpHandler({
+  npmRegistryUrl: 'https://registry.npmjs.org',
+  legacy: 'stateless',
+  jsonSchemaValidator: new CfWorkerJsonSchemaValidator(),
+  allowedHosts: ['mcp.example.com'],
+  allowedOrigins: ['app.example.com'],
+  bearerAuth: {
+    requiredScopes: ['mcp:read'],
+    verifier: {
+      verifyAccessToken: async (token) => {
+        // Validate JWT or opaque token and return AuthInfo
+        return { token, clientId: 'worker-client', scopes: ['mcp:read'], expiresAt: 0 };
+      },
+    },
+  },
+  docs: {
+    readmeText,
+    mcpSpecText,
+  },
+  enableSkills: true,
+});
 
 export default {
   async fetch(request: Request): Promise<Response> {
@@ -509,9 +1051,6 @@ export default {
   },
 };
 ```
-
-**100% MCP v2 Compliance**: Powered by `WebStandardStreamableHTTPServerTransport`, this handler natively activates all 3 MCP primitives (**Tools**, **Resources**, and **Prompts**) with SSE streaming, protocol negotiation, and Web Standard `Request` $\rightarrow$ `Response` compatibility.
-
 
 ---
 

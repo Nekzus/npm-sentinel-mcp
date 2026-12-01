@@ -1,17 +1,16 @@
 import * as fs from 'node:fs';
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { handleNpmVersions } from '../../index';
 
 // Mocks must be defined before imports
 vi.mock('node:fs');
-vi.mock('node-fetch');
 
 // We don't necessarily need to mock crypto if we just want MD5,
 // but mocking it ensures we don't depend on actual hashing if we wanted to simplify.
 // However, the real crypto works fine and is predictable.
 
 describe('Cache Invalidation and ignoreCache', () => {
-	let fetchMock: any;
+	let fetchMock: ReturnType<typeof vi.fn>;
 	// We'll control what the "filesystem" returns
 	let mockLockfileContent = 'initial-lockfile-content';
 	let mockFileExists = true;
@@ -43,10 +42,8 @@ describe('Cache Invalidation and ignoreCache', () => {
 			return Buffer.from(mockLockfileContent);
 		});
 
-		// Mock fetch
-		const { default: fetch } = await import('node-fetch');
-		fetchMock = fetch;
-		fetchMock.mockImplementation(() => {
+		// Mock globalThis.fetch
+		fetchMock = vi.fn().mockImplementation(() => {
 			return Promise.resolve({
 				ok: true,
 				status: 200,
@@ -61,6 +58,11 @@ describe('Cache Invalidation and ignoreCache', () => {
 				text: () => Promise.resolve('{"name":"react"}'),
 			});
 		});
+		vi.stubGlobal('fetch', fetchMock);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
 	});
 
 	test('should cache results when ignoreCache is not used', async () => {
