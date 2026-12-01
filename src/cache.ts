@@ -1,70 +1,84 @@
-import * as crypto from 'node:crypto';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+import type { CachePort } from './core/context.js';
 
+export const CACHE_TTL_SHORT = 5 * 60 * 1000; // 5 minutes
 export const CACHE_TTL_MEDIUM = 60 * 60 * 1000; // 1 hour
 export const CACHE_TTL_LONG = 6 * 60 * 60 * 1000; // 6 hours
 export const CACHE_TTL_VERY_LONG = 24 * 60 * 60 * 1000; // 24 hours
-export const MAX_CACHE_SIZE = 500; // Max number of items in cache
+export const MAX_CACHE_SIZE = 500;
 
 export interface CacheEntry<T> {
 	data: T;
 	expiresAt: number;
 }
 
-export const apiCache = new Map<string, CacheEntry<any>>();
-let currentLockfilePath: string | null = null;
-let currentLockfileMtimeMs: number | null = null;
-let currentLockfileSize: number | null = null;
-let currentLockfileHash: string | null = null;
-
-export function getLockfileHash(): string | null {
-	const lockfiles = ['pnpm-lock.yaml', 'package-lock.json', 'yarn.lock'];
-	for (const lockfile of lockfiles) {
-		const fullPath = path.join(process.cwd(), lockfile);
-		if (fs.existsSync(fullPath)) {
-			try {
-				const stat = fs.statSync(fullPath);
-				if (
-					stat &&
-					typeof stat.mtimeMs === 'number' &&
-					typeof stat.size === 'number' &&
-					fullPath === currentLockfilePath &&
-					stat.mtimeMs === currentLockfileMtimeMs &&
-					stat.size === currentLockfileSize &&
-					currentLockfileHash !== null
-				) {
-					return currentLockfileHash;
-				}
-				const content = fs.readFileSync(fullPath);
-				const hash = crypto.createHash('md5').update(content).digest('hex');
-				if (stat && typeof stat.mtimeMs === 'number' && typeof stat.size === 'number') {
-					currentLockfilePath = fullPath;
-					currentLockfileMtimeMs = stat.mtimeMs;
-					currentLockfileSize = stat.size;
-				}
-				return hash;
-			} catch (e) {
-				console.error(`Error reading lockfile ${lockfile}:`, e);
-			}
-		}
-	}
-	currentLockfilePath = null;
-	currentLockfileMtimeMs = null;
-	currentLockfileSize = null;
-	return null;
+export interface MemoryCacheOptions {
+	maxSize?: number;
+	onBeforeGet?: () => void;
 }
 
-currentLockfileHash = getLockfileHash();
+export interface MemoryCache extends CachePort {
+	get<T>(key: string): T | undefined;
+	set<T>(key: string, value: T, ttlMilliseconds: number): void;
+	clear(): void;
+	size(): number;
+	store: Map<string, CacheEntry<any>>;
+}
+
+export function createMemoryCache(options: MemoryCacheOptions = {}): MemoryCache {
+	const maxSize = options.maxSize ?? MAX_CACHE_SIZE;
+	const store = new Map<string, CacheEntry<any>>();
+
+	return {
+		store,
+		get<T>(key: string): T | undefined {
+			options.onBeforeGet?.();
+			const entry = store.get(key);
+			if (entry && entry.expiresAt > Date.now()) {
+				return entry.data as T;
+			}
+			if (entry && entry.expiresAt <= Date.now()) {
+				store.delete(key);
+			}
+			return undefined;
+		},
+		set<T>(key: string, value: T, ttlMilliseconds: number): void {
+			if (ttlMilliseconds <= 0) return;
+
+			const expiresAt = Date.now() + ttlMilliseconds;
+			store.set(key, { data: value, expiresAt });
+
+			if (store.size > maxSize) {
+				const oldestKey = store.keys().next().value;
+				if (oldestKey) {
+					store.delete(oldestKey);
+				}
+			}
+		},
+		clear(): void {
+			store.clear();
+		},
+		size(): number {
+			return store.size;
+		},
+	};
+}
+
+let defaultInvalidatorHook: (() => void) | undefined;
+
+export function setDefaultCacheInvalidator(fn: (() => void) | undefined): void {
+	defaultInvalidatorHook = fn;
+}
 
 export function checkCacheInvalidation(): void {
-	const newHash = getLockfileHash();
-	if (newHash !== currentLockfileHash) {
-		console.error('[Cache] Lockfile changed, invalidating all cache entries.');
-		apiCache.clear();
-		currentLockfileHash = newHash;
-	}
+	defaultInvalidatorHook?.();
 }
+
+export const defaultMemoryCache = createMemoryCache({
+	maxSize: MAX_CACHE_SIZE,
+	onBeforeGet: () => defaultInvalidatorHook?.(),
+});
+
+export const apiCache = defaultMemoryCache.store;
 
 export function generateCacheKey(
 	toolName: string,
@@ -74,35 +88,17 @@ export function generateCacheKey(
 }
 
 export function cacheGet<T>(key: string): T | undefined {
-	checkCacheInvalidation();
-	const entry = apiCache.get(key);
-	if (entry && entry.expiresAt > Date.now()) {
-		return entry.data as T;
-	}
-	if (entry && entry.expiresAt <= Date.now()) {
-		apiCache.delete(key);
-	}
-	return undefined;
+	return defaultMemoryCache.get<T>(key);
 }
 
 export function cacheSet<T>(key: string, value: T, ttlMilliseconds: number): void {
-	if (ttlMilliseconds <= 0) return;
-
-	const expiresAt = Date.now() + ttlMilliseconds;
-	apiCache.set(key, { data: value, expiresAt });
-
-	if (apiCache.size > MAX_CACHE_SIZE) {
-		const oldestKey = apiCache.keys().next().value;
-		if (oldestKey) {
-			apiCache.delete(oldestKey);
-		}
-	}
+	defaultMemoryCache.set<T>(key, value, ttlMilliseconds);
 }
 
 export const cacheManager = {
 	get: cacheGet,
 	set: cacheSet,
-	clear: () => apiCache.clear(),
+	clear: () => defaultMemoryCache.clear(),
 	generateKey: generateCacheKey,
-	size: () => apiCache.size,
+	size: () => defaultMemoryCache.size(),
 };

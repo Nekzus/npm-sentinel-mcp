@@ -128,11 +128,15 @@ describe('Schema Portability & Unified Config', () => {
 		}
 	});
 
-	it('should propagate npmRegistryUrl from createMcpHttpHandler to index.ts config', () => {
+	it('should isolate npmRegistryUrl per createMcpHttpHandler instance without mutating global config', () => {
 		const originalUrl = getNpmRegistryUrl();
 		try {
-			createMcpHttpHandler({ npmRegistryUrl: 'https://custom-registry.example.com/' });
-			expect(getNpmRegistryUrl()).toBe('https://custom-registry.example.com');
+			const handler = createMcpHttpHandler({
+				npmRegistryUrl: 'https://custom-registry.example.com/',
+			});
+			expect(typeof handler).toBe('function');
+			expect(typeof handler.fetch).toBe('function');
+			expect(getNpmRegistryUrl()).toBe(originalUrl);
 		} finally {
 			setNpmRegistryUrl(originalUrl);
 		}

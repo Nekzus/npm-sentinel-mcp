@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { handleNpmPackageReadme } from '../../index';
 import { extractTextFromResponse, validateToolResponse } from '../utils/test-helpers';
 
@@ -16,41 +16,44 @@ const createMockResponse = (body: any, ok = true, status = 200) => {
 	});
 };
 
-vi.mock('node-fetch', () => {
-	return {
-		default: vi.fn().mockImplementation((url: string) => {
-			if (mockResponses.has(url)) {
-				return mockResponses.get(url)!();
-			}
-			// Fallback mock para el registry
-			if (url.includes('registry.npmjs.org/zod')) {
-				return createMockResponse({
-					name: 'zod',
-					'dist-tags': { latest: '4.4.3' },
-					versions: {
-						'4.4.3': {
-							name: 'zod',
-							version: '4.4.3',
-							readme: null, // Sin README en el registry
-						},
+function createGlobalFetchMock() {
+	return vi.fn().mockImplementation((url: string) => {
+		if (mockResponses.has(url)) {
+			return mockResponses.get(url)!();
+		}
+		// Fallback mock para el registry
+		if (url.includes('registry.npmjs.org/zod')) {
+			return createMockResponse({
+				name: 'zod',
+				'dist-tags': { latest: '4.4.3' },
+				versions: {
+					'4.4.3': {
+						name: 'zod',
+						version: '4.4.3',
+						readme: null, // Sin README en el registry
 					},
-				});
-			}
-			// Fallback mock por defecto
-			return Promise.resolve({
-				ok: false,
-				status: 404,
-				statusText: 'Not Found',
-				headers: new Map(),
+				},
 			});
-		}),
-	};
-});
+		}
+		// Fallback mock por defecto
+		return Promise.resolve({
+			ok: false,
+			status: 404,
+			statusText: 'Not Found',
+			headers: new Map(),
+		});
+	});
+}
 
 describe('handleNpmPackageReadme CDN Fallback', () => {
 	beforeEach(() => {
 		vi.clearAllMocks();
 		mockResponses.clear();
+		vi.stubGlobal('fetch', createGlobalFetchMock());
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
 	});
 
 	test('should fallback to jsDelivr CDN when registry readme is null', async () => {

@@ -1,5 +1,17 @@
-import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
+import type {
+	CallToolResult,
+	McpServer,
+	ResourceLink,
+	ServerContext,
+} from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import {
+	defaultStderrLogger,
+	type ExecutionContext,
+	extractTraceId,
+	type HandlerExecutionOptions,
+} from '../core/context.js';
+import { parsePackageInput } from '../handlers/common.js';
 import {
 	handleNpmAlternatives,
 	handleNpmChangelogAnalysis,
@@ -22,7 +34,7 @@ import {
 	handleNpmVulnerabilities,
 } from '../handlers/index.js';
 import { NPM_METRICS_ICON, NPM_REGISTRY_ICON, NPM_SECURITY_ICON } from '../icons.js';
-import { PackageListSchema, SearchQuerySchema } from '../schemas.js';
+import { isValidNpmPackageName, PackageListSchema, SearchQuerySchema } from '../schemas.js';
 
 // Helper schemas for structured outputs (MCP v2)
 const BatchItemResultSchema = z.object({
@@ -92,7 +104,131 @@ export async function withStructuredOutput(
 	return res;
 }
 
-export function registerAllTools(server: McpServer): void {
+type PackageResourceKind = 'readme' | 'deps' | 'manifest' | 'security';
+
+const RESOURCE_LINK_DESCRIPTIONS: Record<PackageResourceKind, (pkgLabel: string) => string> = {
+	readme: (pkgLabel) => `README resource for npm package ${pkgLabel}`,
+	deps: (pkgLabel) => `Dependency graph resource for npm package ${pkgLabel}`,
+	manifest: (pkgLabel) =>
+		`Consolidated manifest and TypeScript types resource for npm package ${pkgLabel}`,
+	security: (pkgLabel) =>
+		`Consolidated security posture resource (OSV, deprecation, Scorecard) for npm package ${pkgLabel}`,
+};
+
+function extractErroredPackageKeys(result: CallToolResult): Set<string> {
+	const errored = new Set<string>();
+	const structured = result.structuredContent as {
+		results?: Array<{
+			packageInput?: unknown;
+			packageName?: unknown;
+			package?: unknown;
+			status?: unknown;
+		}>;
+	} | null;
+	if (!structured || !Array.isArray(structured.results)) {
+		return errored;
+	}
+	for (const item of structured.results) {
+		if (item?.status !== 'error') continue;
+		for (const candidate of [item.packageInput, item.package, item.packageName]) {
+			if (typeof candidate === 'string' && candidate.trim().length > 0) {
+				errored.add(candidate.trim());
+			}
+		}
+	}
+	return errored;
+}
+
+function appendResourceLinks(
+	result: CallToolResult,
+	packages: string[],
+	kind: PackageResourceKind,
+): CallToolResult {
+	if (result.isError) return result;
+	const erroredKeys = extractErroredPackageKeys(result);
+	const links = buildResourceLinks(packages, kind, erroredKeys);
+	return links.length > 0 ? { ...result, content: [...result.content, ...links] } : result;
+}
+
+function buildResourceLinks(
+	packages: string[],
+	kind: PackageResourceKind,
+	erroredKeys: Set<string> = new Set(),
+): ResourceLink[] {
+	const seen = new Set<string>();
+	const links: ResourceLink[] = [];
+
+	for (const rawInput of packages) {
+		if (typeof rawInput !== 'string') continue;
+		const trimmed = rawInput.trim();
+		if (trimmed.length === 0) continue;
+
+		const parsed = parsePackageInput(trimmed);
+		if (!isValidNpmPackageName(parsed.name)) continue;
+
+		const atIdx = trimmed.lastIndexOf('@');
+		const explicitVersion = atIdx > 0 ? trimmed.slice(atIdx + 1).trim() : '';
+		const hasExplicitVersion = explicitVersion.length > 0 && !/[\s\0/?#]/.test(explicitVersion);
+		const resourceKey = hasExplicitVersion ? `${parsed.name}@${explicitVersion}` : parsed.name;
+
+		if (erroredKeys.has(trimmed) || erroredKeys.has(resourceKey)) continue;
+		if (seen.has(resourceKey)) continue;
+		seen.add(resourceKey);
+
+		const normalizedLinkName = `${resourceKey.replace(/^@/, '').replaceAll('/', '-')}-${kind}`;
+
+		links.push({
+			type: 'resource_link',
+			uri: `npm://package/${encodeURIComponent(resourceKey)}/${kind}`,
+			name: normalizedLinkName,
+			mimeType: kind === 'readme' ? 'text/markdown' : 'application/json',
+			description: RESOURCE_LINK_DESCRIPTIONS[kind](resourceKey),
+		});
+	}
+
+	return links;
+}
+
+function createInvocationOptions(
+	toolName: string,
+	detail: string,
+	ctx: ServerContext | undefined,
+	execContext?: ExecutionContext,
+): HandlerExecutionOptions {
+	const logger = execContext?.logger ?? defaultStderrLogger;
+	const traceId = extractTraceId(ctx);
+	logger.info(`Executing ${toolName}: ${detail}`, traceId ? { traceId } : undefined);
+
+	const progressToken = ctx?.mcpReq?._meta?.progressToken;
+	const notify = ctx?.mcpReq?.notify;
+
+	return {
+		signal: ctx?.mcpReq?.signal,
+		npmRegistryUrl: execContext?.npmRegistryUrl,
+		cache: execContext?.cache,
+		logger,
+		onProgress:
+			progressToken !== undefined && typeof notify === 'function'
+				? async (progress, total, message) => {
+						try {
+							await notify({
+								method: 'notifications/progress',
+								params: {
+									progressToken,
+									progress,
+									total,
+									...(message ? { message } : {}),
+								},
+							});
+						} catch {
+							// Ignorar fallos de notificación si el transporte se cerró
+						}
+					}
+				: undefined,
+	};
+}
+
+export function registerAllTools(server: McpServer, execContext?: ExecutionContext): void {
 	server.registerTool(
 		'npmVersions',
 		{
@@ -110,9 +246,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmVersions for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmVersions(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmVersions',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmVersions(args, opts));
 		},
 	);
 
@@ -133,9 +274,10 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmLatest for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmLatest(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmLatest', args.packages.join(', '), ctx, execContext);
+			const result = await withStructuredOutput(handleNpmLatest(args, opts));
+			return appendResourceLinks(result, args.packages, 'manifest');
 		},
 	);
 
@@ -146,6 +288,12 @@ export function registerAllTools(server: McpServer): void {
 			inputSchema: z.object({
 				packages: PackageListSchema.describe('List of package names to analyze dependencies for'),
 				ignoreCache: z.boolean().optional().describe('Force a fresh lookup, ignoring the cache'),
+				includeFullContent: z
+					.boolean()
+					.optional()
+					.describe(
+						'Include transitiveGraph inline in response (default: true). Set false to keep payload compact and use the returned resource_link.',
+					),
 			}),
 			outputSchema: BatchResultOutputSchema,
 			icons: NPM_REGISTRY_ICON,
@@ -156,9 +304,10 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmDeps for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmDeps(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmDeps', args.packages.join(', '), ctx, execContext);
+			const result = await withStructuredOutput(handleNpmDeps(args, opts));
+			return appendResourceLinks(result, args.packages, 'deps');
 		},
 	);
 
@@ -179,9 +328,9 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmTypes for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmTypes(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmTypes', args.packages.join(', '), ctx, execContext);
+			return await withStructuredOutput(handleNpmTypes(args, opts));
 		},
 	);
 
@@ -202,9 +351,9 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmSize for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmSize(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmSize', args.packages.join(', '), ctx, execContext);
+			return await withStructuredOutput(handleNpmSize(args, opts));
 		},
 	);
 
@@ -225,12 +374,15 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: false,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.(
-				'info',
-				`Executing npmVulnerabilities for ${args.packages.join(', ')}`,
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmVulnerabilities',
+				args.packages.join(', '),
+				ctx,
+				execContext,
 			);
-			return await withStructuredOutput(handleNpmVulnerabilities(args));
+			const result = await withStructuredOutput(handleNpmVulnerabilities(args, opts));
+			return appendResourceLinks(result, args.packages, 'security');
 		},
 	);
 
@@ -256,12 +408,9 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (
-			args: { packages: string[]; period?: 'last-week' | 'last-month' | 'last-year' },
-			ctx: any,
-		) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmTrends for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmTrends(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmTrends', args.packages.join(', '), ctx, execContext);
+			return await withStructuredOutput(handleNpmTrends(args, opts));
 		},
 	);
 
@@ -282,9 +431,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmCompare for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmCompare(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmCompare',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmCompare(args, opts));
 		},
 	);
 
@@ -305,9 +459,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmMaintainers for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmMaintainers(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmMaintainers',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmMaintainers(args, opts));
 		},
 	);
 
@@ -329,9 +488,9 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmScore for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmScore(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmScore', args.packages.join(', '), ctx, execContext);
+			return await withStructuredOutput(handleNpmScore(args, opts));
 		},
 	);
 
@@ -342,6 +501,12 @@ export function registerAllTools(server: McpServer): void {
 			inputSchema: z.object({
 				packages: PackageListSchema.describe('List of package names to get READMEs for'),
 				ignoreCache: z.boolean().optional().describe('Force a fresh lookup, ignoring the cache'),
+				includeFullContent: z
+					.boolean()
+					.optional()
+					.describe(
+						'Include full README body inline in response (default: true). Set false to keep payload compact and use the returned resource_link.',
+					),
 			}),
 			outputSchema: BatchResultOutputSchema,
 			icons: NPM_REGISTRY_ICON,
@@ -352,12 +517,15 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.(
-				'info',
-				`Executing npmPackageReadme for ${args.packages.join(', ')}`,
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmPackageReadme',
+				args.packages.join(', '),
+				ctx,
+				execContext,
 			);
-			return await withStructuredOutput(handleNpmPackageReadme(args));
+			const result = await withStructuredOutput(handleNpmPackageReadme(args, opts));
+			return appendResourceLinks(result, args.packages, 'readme');
 		},
 	);
 
@@ -384,9 +552,9 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: false,
 			},
 		},
-		async (args: { query: string; limit?: number }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmSearch for query: "${args.query}"`);
-			return await withStructuredOutput(handleNpmSearch(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions('npmSearch', `"${args.query}"`, ctx, execContext);
+			return await withStructuredOutput(handleNpmSearch(args, opts));
 		},
 	);
 
@@ -409,12 +577,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.(
-				'info',
-				`Executing npmLicenseCompatibility for ${args.packages.join(', ')}`,
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmLicenseCompatibility',
+				args.packages.join(', '),
+				ctx,
+				execContext,
 			);
-			return await withStructuredOutput(handleNpmLicenseCompatibility(args));
+			return await withStructuredOutput(handleNpmLicenseCompatibility(args, opts));
 		},
 	);
 
@@ -435,9 +605,15 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmRepoStats for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmRepoStats(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmRepoStats',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			const result = await withStructuredOutput(handleNpmRepoStats(args, opts));
+			return appendResourceLinks(result, args.packages, 'security');
 		},
 	);
 
@@ -458,9 +634,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmDeprecated for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmDeprecated(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmDeprecated',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmDeprecated(args, opts));
 		},
 	);
 
@@ -481,12 +662,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.(
-				'info',
-				`Executing npmChangelogAnalysis for ${args.packages.join(', ')}`,
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmChangelogAnalysis',
+				args.packages.join(', '),
+				ctx,
+				execContext,
 			);
-			return await withStructuredOutput(handleNpmChangelogAnalysis(args));
+			return await withStructuredOutput(handleNpmChangelogAnalysis(args, opts));
 		},
 	);
 
@@ -507,9 +690,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: false,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmAlternatives for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmAlternatives(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmAlternatives',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmAlternatives(args, opts));
 		},
 	);
 
@@ -530,9 +718,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmQuality for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmQuality(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmQuality',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmQuality(args, opts));
 		},
 	);
 
@@ -553,9 +746,14 @@ export function registerAllTools(server: McpServer): void {
 				idempotentHint: true,
 			},
 		},
-		async (args: { packages: string[] }, ctx: any) => {
-			await ctx?.mcpReq?.log?.('info', `Executing npmMaintenance for ${args.packages.join(', ')}`);
-			return await withStructuredOutput(handleNpmMaintenance(args));
+		async (args, ctx) => {
+			const opts = createInvocationOptions(
+				'npmMaintenance',
+				args.packages.join(', '),
+				ctx,
+				execContext,
+			);
+			return await withStructuredOutput(handleNpmMaintenance(args, opts));
 		},
 	);
 }

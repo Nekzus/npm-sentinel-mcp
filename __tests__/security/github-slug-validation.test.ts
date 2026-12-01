@@ -1,16 +1,18 @@
-import { beforeEach, describe, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import { handleNpmChangelogAnalysis, handleNpmRepoStats } from '../../index';
 import { extractTextFromResponse } from '../utils/test-helpers';
-
-vi.mock('node-fetch');
 
 describe('Security: GitHub Slug Validation (SSRF / Path Traversal)', () => {
 	let fetchMock: ReturnType<typeof vi.fn>;
 
-	beforeEach(async () => {
+	beforeEach(() => {
 		vi.clearAllMocks();
-		const { default: fetch } = await import('node-fetch');
-		fetchMock = fetch as unknown as ReturnType<typeof vi.fn>;
+		fetchMock = vi.fn();
+		vi.stubGlobal('fetch', fetchMock);
+	});
+
+	afterEach(() => {
+		vi.unstubAllGlobals();
 	});
 
 	test('handleNpmRepoStats should reject path-traversal GitHub slugs without calling GitHub or deps.dev', async () => {
